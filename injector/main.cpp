@@ -3,16 +3,41 @@
 #include <Windows.h>
 #include <TlHelp32.h>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
+
+using NtCreateThreadEx_t = NTSTATUS(NTAPI*)(
+    PHANDLE ThreadHandle,
+    ACCESS_MASK DesiredAccess,
+    PVOID ObjectAttributes,
+    HANDLE ProcessHandle,
+    PVOID StartRoutine,
+    PVOID Argument,
+    ULONG CreateFlags,
+    SIZE_T ZeroBits,
+    SIZE_T StackSize,
+    SIZE_T MaximumStackSize,
+    PVOID AttributeList
+);
+
+using SetProcessValidCallTargets_t = BOOL(WINAPI*)(
+    HANDLE hProcess,
+    PVOID VirtualAddress,
+    SIZE_T RegionSize,
+    ULONG NumberOfOffsets,
+    PCFG_CALL_TARGET_INFO OffsetInformation
+);
 
 bool EnableDebugPrivilege() {
     HANDLE hToken = nullptr;
@@ -37,27 +62,51 @@ bool EnableDebugPrivilege() {
     return ok && (err == ERROR_SUCCESS);
 }
 
-DWORD FindProcessIdByName(const std::wstring& processName) {
+std::vector<DWORD> FindAllProcessIdsByName(const std::wstring& processName) {
+    std::vector<DWORD> pids;
     HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (hSnap == INVALID_HANDLE_VALUE) {
-        return 0;
+        return pids;
     }
 
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
 
-    DWORD foundPid = 0;
     if (Process32FirstW(hSnap, &pe)) {
         do {
             if (_wcsicmp(pe.szExeFile, processName.c_str()) == 0) {
-                foundPid = pe.th32ProcessID;
-                break;
+                pids.push_back(pe.th32ProcessID);
             }
         } while (Process32NextW(hSnap, &pe));
     }
 
     CloseHandle(hSnap);
-    return foundPid;
+    return pids;
+}
+
+bool IsProcessRunning(const std::wstring& processName) {
+    return !FindAllProcessIdsByName(processName).empty();
+}
+
+std::vector<DWORD> GetProcessThreads(DWORD pid) {
+    std::vector<DWORD> threads;
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) {
+        return threads;
+    }
+
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(hSnap, &te)) {
+        do {
+            if (te.th32OwnerProcessID == pid) {
+                threads.push_back(te.th32ThreadID);
+            }
+        } while (Thread32Next(hSnap, &te));
+    }
+
+    CloseHandle(hSnap);
+    return threads;
 }
 
 bool IsModuleAlreadyLoaded(DWORD pid, const std::wstring& dllFileName) {
@@ -92,6 +141,210 @@ fs::path GetExecutableDirectory() {
     return fs::path(buf).parent_path();
 }
 
+void WhitelistCfgTarget(HANDLE hProcess, void* targetAddr) {
+    HMODULE hKernelBase = GetModuleHandleW(L"kernelbase.dll");
+    if (!hKernelBase) return;
+
+    auto pSetProcessValidCallTargets = reinterpret_cast<SetProcessValidCallTargets_t>(
+        GetProcAddress(hKernelBase, "SetProcessValidCallTargets")
+    );
+    if (!pSetProcessValidCallTargets) return;
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQueryEx(hProcess, targetAddr, &mbi, sizeof(mbi)) == 0) return;
+
+    CFG_CALL_TARGET_INFO targetInfo{};
+    targetInfo.Offset = reinterpret_cast<ULONG_PTR>(targetAddr) - reinterpret_cast<ULONG_PTR>(mbi.AllocationBase);
+    targetInfo.Flags = CFG_CALL_TARGET_VALID;
+
+    pSetProcessValidCallTargets(hProcess, mbi.AllocationBase, mbi.RegionSize, 1, &targetInfo);
+}
+
+// Methode 1: NtCreateThreadEx (omzeilt Win32 CreateRemoteThread foutcode 87 op Windows 10/11)
+bool TryInjectNtCreateThreadEx(HANDLE hProcess, void* remotePathMem, LPTHREAD_START_ROUTINE pLoadLibraryW, std::wstring& outErr) {
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    auto pNtCreateThreadEx = reinterpret_cast<NtCreateThreadEx_t>(
+        hNtdll ? GetProcAddress(hNtdll, "NtCreateThreadEx") : nullptr
+    );
+
+    if (!pNtCreateThreadEx) {
+        outErr = L"NtCreateThreadEx niet gevonden in ntdll.dll.";
+        return false;
+    }
+
+    WhitelistCfgTarget(hProcess, reinterpret_cast<void*>(pLoadLibraryW));
+
+    HANDLE hRemoteThread = nullptr;
+    NTSTATUS status = pNtCreateThreadEx(
+        &hRemoteThread,
+        THREAD_ALL_ACCESS,
+        nullptr,
+        hProcess,
+        reinterpret_cast<PVOID>(pLoadLibraryW),
+        remotePathMem,
+        0,
+        0,
+        0,
+        0,
+        nullptr
+    );
+
+    if (status < 0 || !hRemoteThread) {
+        wchar_t hexBuf[32];
+        swprintf_s(hexBuf, L"0x%08X", static_cast<unsigned int>(status));
+        outErr = L"NtCreateThreadEx mislukt (NTSTATUS " + std::wstring(hexBuf) + L").";
+        return false;
+    }
+
+    WaitForSingleObject(hRemoteThread, 10000);
+
+    DWORD exitCode = 0;
+    GetExitCodeThread(hRemoteThread, &exitCode);
+    CloseHandle(hRemoteThread);
+
+    if (exitCode == 0) {
+        outErr = L"LoadLibraryW gaf 0 terug (controleer of DLL als Release|x64 is gebouwd).";
+        return false;
+    }
+
+    return true;
+}
+
+// Methode 2: Thread Hijacking (maakt GEEN nieuwe thread aan - omzeilt foutcode 87 volledig)
+bool TryInjectThreadHijack(DWORD pid, HANDLE hProcess, const std::wstring& wideDllPath, LPTHREAD_START_ROUTINE pLoadLibraryW, std::wstring& outErr) {
+    auto threads = GetProcessThreads(pid);
+    if (threads.empty()) {
+        outErr = L"Geen actieve threads gevonden in doelproces.";
+        return false;
+    }
+
+    // Layout van remote buffer:
+    // [0x000 .. 0x0FF] : x64 shellcode
+    // [0x100 .. 0x3FF] : wchar_t dllPath
+    // [0x400 .. 0x407] : uint64_t doneFlag (0 = bezig, 1 = klaar)
+    constexpr SIZE_T kTotalSize = 0x1000;
+    constexpr SIZE_T kPathOffset = 0x100;
+    constexpr SIZE_T kFlagOffset = 0x400;
+
+    BYTE* remoteBase = static_cast<BYTE*>(
+        VirtualAllocEx(hProcess, nullptr, kTotalSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+    );
+    if (!remoteBase) {
+        outErr = L"VirtualAllocEx (RWX) mislukt (foutcode " + std::to_wstring(GetLastError()) + L").";
+        return false;
+    }
+
+    BYTE* remotePathAddr = remoteBase + kPathOffset;
+    BYTE* remoteFlagAddr = remoteBase + kFlagOffset;
+
+    size_t pathBytes = (wideDllPath.size() + 1) * sizeof(wchar_t);
+    if (!WriteProcessMemory(hProcess, remotePathAddr, wideDllPath.c_str(), pathBytes, nullptr)) {
+        outErr = L"WriteProcessMemory (pad) mislukt (foutcode " + std::to_wstring(GetLastError()) + L").";
+        VirtualFreeEx(hProcess, remoteBase, 0, MEM_RELEASE);
+        return false;
+    }
+
+    // Probeer de hoofdthread (of een van de eerste threads) te kapen
+    for (DWORD tid : threads) {
+        HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
+        if (!hThread) continue;
+
+        if (SuspendThread(hThread) == static_cast<DWORD>(-1)) {
+            CloseHandle(hThread);
+            continue;
+        }
+
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_FULL;
+        if (!GetThreadContext(hThread, &ctx)) {
+            ResumeThread(hThread);
+            CloseHandle(hThread);
+            continue;
+        }
+
+        uint64_t originalRip = ctx.Rip;
+        uint64_t dllPathU64 = reinterpret_cast<uint64_t>(remotePathAddr);
+        uint64_t loadLibU64 = reinterpret_cast<uint64_t>(pLoadLibraryW);
+        uint64_t flagU64    = reinterpret_cast<uint64_t>(remoteFlagAddr);
+
+        std::vector<uint8_t> sc;
+        auto pushBytes = [&](std::initializer_list<uint8_t> b) { sc.insert(sc.end(), b); };
+        auto pushU64 = [&](uint64_t v) {
+            for (int i = 0; i < 8; ++i) sc.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+        };
+
+        // Bewaar flags en volatile registers
+        pushBytes({ 0x9C });                         // pushfq
+        pushBytes({ 0x50 });                         // push rax
+        pushBytes({ 0x51 });                         // push rcx
+        pushBytes({ 0x52 });                         // push rdx
+        pushBytes({ 0x41, 0x50 });                   // push r8
+        pushBytes({ 0x41, 0x51 });                   // push r9
+        pushBytes({ 0x41, 0x52 });                   // push r10
+        pushBytes({ 0x41, 0x53 });                   // push r11
+
+        // 16-byte stack alignment + 32-byte shadow space voor Windows x64 ABI
+        pushBytes({ 0x48, 0x89, 0xE0 });             // mov rax, rsp
+        pushBytes({ 0x48, 0x83, 0xE4, 0xF0 });       // and rsp, -16
+        pushBytes({ 0x48, 0x83, 0xEC, 0x30 });       // sub rsp, 0x30
+        pushBytes({ 0x48, 0x89, 0x44, 0x24, 0x20 }); // mov [rsp+0x20], rax
+
+        // LoadLibraryW(remotePathAddr)
+        pushBytes({ 0x48, 0xB9 }); pushU64(dllPathU64); // mov rcx, dllPath
+        pushBytes({ 0x48, 0xB8 }); pushU64(loadLibU64); // mov rax, LoadLibraryW
+        pushBytes({ 0xFF, 0xD0 });                      // call rax
+
+        // Markeer doneFlag = 1
+        pushBytes({ 0x48, 0xB9 }); pushU64(flagU64);    // mov rcx, remoteFlagAddr
+        pushBytes({ 0xC6, 0x01, 0x01 });                // mov byte ptr [rcx], 1
+
+        // Herstel stack, registers en spring terug naar originalRip
+        pushBytes({ 0x48, 0x8B, 0x64, 0x24, 0x20 }); // mov rsp, [rsp+0x20]
+        pushBytes({ 0x41, 0x5B });                   // pop r11
+        pushBytes({ 0x41, 0x5A });                   // pop r10
+        pushBytes({ 0x41, 0x59 });                   // pop r9
+        pushBytes({ 0x41, 0x58 });                   // pop r8
+        pushBytes({ 0x5A });                         // pop rdx
+        pushBytes({ 0x59 });                         // pop rcx
+        pushBytes({ 0x58 });                         // pop rax
+        pushBytes({ 0x9D });                         // popfq
+        pushBytes({ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 }); // jmp qword ptr [rip+0]
+        pushU64(originalRip);
+
+        if (!WriteProcessMemory(hProcess, remoteBase, sc.data(), sc.size(), nullptr)) {
+            ResumeThread(hThread);
+            CloseHandle(hThread);
+            continue;
+        }
+
+        ctx.Rip = reinterpret_cast<uint64_t>(remoteBase);
+        if (!SetThreadContext(hThread, &ctx)) {
+            ResumeThread(hThread);
+            CloseHandle(hThread);
+            continue;
+        }
+
+        ResumeThread(hThread);
+        CloseHandle(hThread);
+
+        // Wacht tot shellcode uitgevoerd is (max 4 sec)
+        for (int attempt = 0; attempt < 80; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            uint8_t done = 0;
+            if (ReadProcessMemory(hProcess, remoteFlagAddr, &done, sizeof(done), nullptr) && done == 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                VirtualFreeEx(hProcess, remoteBase, 0, MEM_RELEASE);
+                return true;
+            }
+        }
+
+        // Als deze thread sliep (niet wakker werd), probeer de volgende thread
+    }
+
+    outErr = L"Thread Hijacking kon geen actieve thread uitvoeren.";
+    return false;
+}
+
 bool InjectDll(DWORD pid, const fs::path& dllPath, std::wstring& outError) {
     HANDLE hProcess = OpenProcess(
         PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
@@ -102,6 +355,14 @@ bool InjectDll(DWORD pid, const fs::path& dllPath, std::wstring& outError) {
     if (!hProcess) {
         outError = L"OpenProcess mislukt (foutcode " + std::to_wstring(GetLastError()) +
                    L"). Start SiegeThrowbackInjector.exe als Administrator.";
+        return false;
+    }
+
+    // Controleer of het proces nog echt leeft (geen zombie/afsluitend proces)
+    DWORD exitCode = 0;
+    if (GetExitCodeProcess(hProcess, &exitCode) && exitCode != STILL_ACTIVE) {
+        CloseHandle(hProcess);
+        outError = L"Doelproces (PID " + std::to_wstring(pid) + L") is al afgesloten.";
         return false;
     }
 
@@ -141,29 +402,29 @@ bool InjectDll(DWORD pid, const fs::path& dllPath, std::wstring& outError) {
         return false;
     }
 
-    HANDLE hRemoteThread = CreateRemoteThread(hProcess, nullptr, 0, pLoadLibraryW, remoteMem, 0, nullptr);
-    if (!hRemoteThread) {
-        outError = L"CreateRemoteThread mislukt (foutcode " + std::to_wstring(GetLastError()) + L").";
+    // Stap 1: Probeer NtCreateThreadEx
+    std::wstring ntErr;
+    if (TryInjectNtCreateThreadEx(hProcess, remoteMem, pLoadLibraryW, ntErr)) {
         VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
         CloseHandle(hProcess);
-        return false;
+        return true;
     }
 
-    WaitForSingleObject(hRemoteThread, 10000);
+    std::wcout << L"[!] " << ntErr << L"\n";
+    std::wcout << L"[*] Overschakelen op Thread Hijacking (zonder nieuwe thread)...\n";
 
-    DWORD remoteModuleLow = 0;
-    GetExitCodeThread(hRemoteThread, &remoteModuleLow);
-
-    CloseHandle(hRemoteThread);
     VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
-    CloseHandle(hProcess);
 
-    if (remoteModuleLow == 0) {
-        outError = L"LoadLibraryW gaf 0 terug in het gameproces. Controleer of alle dependencies aanwezig zijn.";
-        return false;
+    // Stap 2: Fallback naar Thread Hijacking
+    std::wstring hijackErr;
+    if (TryInjectThreadHijack(pid, hProcess, widePath, pLoadLibraryW, hijackErr)) {
+        CloseHandle(hProcess);
+        return true;
     }
 
-    return true;
+    CloseHandle(hProcess);
+    outError = ntErr + L"\n       " + hijackErr;
+    return false;
 }
 
 } // namespace
@@ -174,9 +435,6 @@ int wmain(int argc, wchar_t* argv[]) {
     std::wstring targetProcess = L"RainbowSix.exe";
     fs::path dllPath = GetExecutableDirectory() / L"SiegeThrowbackInternal.dll";
 
-    // Ondersteun optionele argumenten:
-    // 1) Drag & drop van een .dll bestand op de .exe
-    // 2) Eigen procesnaam, bijv.: SiegeThrowbackInjector.exe RainbowSix_Vulkan.exe
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
         fs::path candidate(arg);
@@ -199,8 +457,6 @@ int wmain(int argc, wchar_t* argv[]) {
 
     if (!fs::exists(dllPath, ec)) {
         std::wcerr << L"[FOUT] DLL niet gevonden op pad:\n       " << dllPath.wstring() << L"\n\n";
-        std::wcerr << L"Zorg dat SiegeThrowbackInternal.dll in dezelfde map staat als deze injector\n";
-        std::wcerr << L"of sleep de .dll direct op SiegeThrowbackInjector.exe.\n\n";
         system("pause");
         return 1;
     }
@@ -214,10 +470,26 @@ int wmain(int argc, wchar_t* argv[]) {
         std::wcout << L"[!] SeDebugPrivilege niet beschikbaar (start als Admin als OpenProcess faalt).\n";
     }
 
+    if (IsProcessRunning(L"RainbowSix_BE.exe") || IsProcessRunning(L"BEService.exe")) {
+        std::wcout << L"\n[WAARSCHUWING] BattlEye is actief! User-mode injectie wordt geblokkeerd\n";
+        std::wcout << L"               zolang BattlEye draait. Start je Throwback-build zonder BE.\n";
+    }
+
     std::wcout << L"\n[*] Wachten op " << targetProcess << L"...\n";
 
     DWORD pid = 0;
-    while ((pid = FindProcessIdByName(targetProcess)) == 0) {
+    while (true) {
+        auto pids = FindAllProcessIdsByName(targetProcess);
+        if (!pids.empty()) {
+            // Kies het laatste (nieuwste) actieve proces met threads
+            for (auto it = pids.rbegin(); it != pids.rend(); ++it) {
+                if (!GetProcessThreads(*it).empty()) {
+                    pid = *it;
+                    break;
+                }
+            }
+            if (pid != 0) break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
 
@@ -230,7 +502,6 @@ int wmain(int argc, wchar_t* argv[]) {
         return 0;
     }
 
-    // Korte pauze zodat een net gestart gamevenster eerst zijn DX11 swapchain kan aanmaken
     std::wcout << L"[*] Injecteren...\n";
     std::wstring errorMsg;
     if (!InjectDll(pid, dllPath, errorMsg)) {
