@@ -1,14 +1,18 @@
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
-#include <filesystem>
-#include <algorithm>
 
 #ifndef PROCESS_SET_LIMITED_INFORMATION
 #define PROCESS_SET_LIMITED_INFORMATION 0x0200
 #endif
+
+using NTSTATUS = LONG;
 
 using pNtCreateThreadEx = NTSTATUS(NTAPI*)(
     PHANDLE ThreadHandle,
@@ -22,7 +26,7 @@ using pNtCreateThreadEx = NTSTATUS(NTAPI*)(
     SIZE_T StackSize,
     SIZE_T MaximumStackSize,
     PVOID AttributeList
-);
+    );
 
 static bool EnableDebugPrivilege() {
     HANDLE hToken = nullptr;
@@ -121,7 +125,7 @@ static DWORD FindMainWindowThreadId(DWORD pid) {
             return FALSE;
         }
         return TRUE;
-    }, reinterpret_cast<LPARAM>(&ctx));
+        }, reinterpret_cast<LPARAM>(&ctx));
 
     return ctx.bestTid;
 }
@@ -138,12 +142,12 @@ static std::vector<DWORD> GetProcessThreads(DWORD pid) {
 
     THREADENTRY32 te{};
     te.dwSize = sizeof(te);
-    if (Thread32FirstW(snap, &te)) {
+    if (Thread32First(snap, &te)) {
         do {
             if (te.th32OwnerProcessID == pid && te.th32ThreadID != mainTid) {
                 tids.push_back(te.th32ThreadID);
             }
-        } while (Thread32NextW(snap, &te));
+        } while (Thread32Next(snap, &te));
     }
     CloseHandle(snap);
     return tids;
@@ -306,8 +310,9 @@ int wmain(int argc, wchar_t* argv[]) {
         ? std::filesystem::path(argv[1])
         : (exeDir / L"SiegeThrowbackInternal.dll");
 
-    dllPath = std::filesystem::weakly_canonical(dllPath);
-    if (!std::filesystem::exists(dllPath)) {
+    std::error_code ec;
+    dllPath = std::filesystem::weakly_canonical(dllPath, ec);
+    if (!std::filesystem::exists(dllPath, ec)) {
         std::wcerr << L"[-] DLL niet gevonden: " << dllPath << L"\n";
         std::wcout << L"Druk op Enter om te sluiten...\n";
         std::cin.get();
@@ -328,15 +333,15 @@ int wmain(int argc, wchar_t* argv[]) {
     std::wcout << L"[+] Proces gevonden (PID: " << pid << L")\n";
 
     DWORD desiredAccess = PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ |
-                          PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_SET_LIMITED_INFORMATION;
+        PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_SET_LIMITED_INFORMATION;
     HANDLE hProc = OpenProcess(desiredAccess, FALSE, pid);
     if (!hProc) {
         hProc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ |
-                            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION, FALSE, pid);
+            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION, FALSE, pid);
     }
     if (!hProc) {
         std::wcerr << L"[-] OpenProcess mislukt (foutcode: " << GetLastError()
-                   << L"). Start de injector als Administrator!\n";
+            << L"). Start de injector als Administrator!\n";
         std::wcout << L"Druk op Enter om te sluiten...\n";
         std::cin.get();
         return 1;
