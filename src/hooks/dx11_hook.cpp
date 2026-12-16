@@ -54,7 +54,6 @@ namespace {
 
         if (MenuUI::g_IsOpen) {
             ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
-            // Blokkeer muis/toetsenbord input naar het spel terwijl het menu open is
             switch (uMsg) {
                 case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
                 case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
@@ -96,13 +95,12 @@ namespace {
                 UITheme::ApplyDarkRedStyle();
                 ImGui_ImplWin32_Init(g_Hwnd);
                 ImGui_ImplDX11_Init(g_Device, g_Context);
+                InternalFeatures::Initialize();
                 g_Initialized = true;
             } else {
                 return oPresent(pSwapChain, SyncInterval, Flags);
             }
         }
-
-        InternalFeatures::Tick();
 
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
@@ -111,6 +109,7 @@ namespace {
         ImGuiIO& io = ImGui::GetIO();
         io.MouseDrawCursor = MenuUI::g_IsOpen;
 
+        InternalFeatures::Tick(io.DisplaySize.x, io.DisplaySize.y);
         EspRenderer::RenderBackgroundVisuals(io.DisplaySize.x, io.DisplaySize.y);
         MenuUI::Render();
 

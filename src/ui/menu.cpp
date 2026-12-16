@@ -2,6 +2,7 @@
 #include "theme.h"
 #include "../core/settings.h"
 #include "../offsets/offsets.h"
+#include "../features/internal_features.h"
 #include "imgui.h"
 #include <cstring>
 #include <cstdio>
@@ -9,34 +10,43 @@
 namespace MenuUI {
 
 static void RenderHomeTab() {
-    ImGui::Text("DASHBOARD & LEGACY OFFSET REFERENCE");
+    ImGui::Text("DASHBOARD & LIVE AOB OFFSET EXPLORER");
     ImGui::TextColored(UITheme::TextSecondary, "SiegeThrowback Internal Suite — C++20 / DirectX 11 In-Game Architecture");
     ImGui::Spacing();
 
-    UITheme::BeginSectionCard("##StatusCard", "SYSTEM & ARCHITECTURE");
+    const auto diag = InternalFeatures::GetDiagnostics();
+
+    UITheme::BeginSectionCard("##StatusCard", "SYSTEM & LIVE ENGINE STATUS");
     ImGui::Columns(3, nullptr, false);
-    ImGui::TextColored(UITheme::TextMuted, "ACTIVE PROFILE");
-    ImGui::Text("%s", g_Settings.activeProfile.c_str());
+    ImGui::TextColored(UITheme::TextMuted, "AOB SIGNATURES");
+    ImGui::TextColored(ImVec4(0.18f, 0.80f, 0.44f, 1.0f), "%d Matched", Offsets::SignaturesMatchedCount);
     ImGui::NextColumn();
-    ImGui::TextColored(UITheme::TextMuted, "ARCHITECTURE");
-    ImGui::Text("C++20 / DX11 Internal DLL");
+    ImGui::TextColored(UITheme::TextMuted, "ENTITIES / SKELETONS");
+    ImGui::Text("%d Players | %d Skel | %d Gadgets", diag.entityCount, diag.skeletonCount, diag.gadgetCount);
     ImGui::NextColumn();
-    ImGui::TextColored(UITheme::TextMuted, "RENDER SYNC");
-    ImGui::TextColored(ImVec4(0.18f, 0.80f, 0.44f, 1.0f), "Direct Present Hook (0 Lag)");
+    ImGui::TextColored(UITheme::TextMuted, "CAMERA STATUS");
+    ImGui::TextColored(diag.cameraValid ? ImVec4(0.18f, 0.80f, 0.44f, 1.0f) : ImVec4(0.96f, 0.62f, 0.0f, 1.0f),
+                       "%s", diag.cameraValid ? "Active Orthonormal" : "Waiting for Match");
     ImGui::Columns(1);
+    ImGui::Spacing();
+    ImGui::TextColored(UITheme::TextSecondary, "%s", diag.cameraSource.c_str());
     UITheme::EndSectionCard();
 
     UITheme::BeginSectionCard("##OffsetCard", "OFFSET & AOB SIGNATURE EXPLORER");
     static char searchBuf[128] = "";
     ImGui::SetNextItemWidth(320.0f);
     ImGui::InputTextWithHint("##OffsetSearch", "Zoek offset naam, hex of signature...", searchBuf, sizeof(searchBuf));
+    ImGui::SameLine();
+    if (ImGui::Button("Re-Scan AOB Signatures")) {
+        Offsets::ScanAllSignatures();
+    }
     ImGui::Spacing();
 
-    if (ImGui::BeginTable("##OffsetsTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 320))) {
+    if (ImGui::BeginTable("##OffsetsTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 300))) {
         ImGui::TableSetupColumn("Offset Name", ImGuiTableColumnFlags_WidthFixed, 145.0f);
         ImGui::TableSetupColumn("Hex RVA", ImGuiTableColumnFlags_WidthFixed, 95.0f);
         ImGui::TableSetupColumn("Namespace", ImGuiTableColumnFlags_WidthFixed, 115.0f);
-        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 130.0f);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 140.0f);
         ImGui::TableSetupColumn("AOB Signature", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
 
@@ -47,11 +57,14 @@ static void RenderHomeTab() {
                 std::strstr(entry.signature, searchBuf) == nullptr) {
                 continue;
             }
+            bool matched = std::strcmp(entry.status, "AOB Matched") == 0;
+            ImVec4 statusCol = matched ? ImVec4(0.18f, 0.80f, 0.44f, 1.0f) : ImVec4(0.96f, 0.62f, 0.0f, 1.0f);
+
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(entry.name);
             ImGui::TableSetColumnIndex(1); ImGui::Text("0x%llX", static_cast<unsigned long long>(entry.hexValue));
             ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(entry.category);
-            ImGui::TableSetColumnIndex(3); ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.0f, 1.0f), "%s", entry.status);
+            ImGui::TableSetColumnIndex(3); ImGui::TextColored(statusCol, "%s", entry.status);
             ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted(entry.signature);
         }
         ImGui::EndTable();
