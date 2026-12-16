@@ -4,6 +4,7 @@
 #include "imgui.h"
 #include <cmath>
 #include <cstdio>
+#include <algorithm>
 
 namespace EspRenderer {
 

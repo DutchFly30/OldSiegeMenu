@@ -1,6 +1,7 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <algorithm>
 
 struct Vec2 {
     float x = 0.0f;

@@ -46,6 +46,10 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>d3d11.lib;dxgi.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <PreBuildEvent>
+      <Command>if not exist "$(ProjectDir)ext\imgui\imgui.h" powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)setup_deps.ps1"</Command>
+      <Message>Checking Dear ImGui and MinHook dependencies...</Message>
+    </PreBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
@@ -65,6 +69,10 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>d3d11.lib;dxgi.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <PreBuildEvent>
+      <Command>if not exist "$(ProjectDir)ext\imgui\imgui.h" powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)setup_deps.ps1"</Command>
+      <Message>Checking Dear ImGui and MinHook dependencies...</Message>
+    </PreBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\dllmain.cpp" />
