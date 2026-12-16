@@ -27,6 +27,7 @@ namespace {
     float g_HipfireScale38 = 0.0f;
     float g_LastSliderFov = -1.0f;
     bool g_UserModifiedFov = false;
+    bool g_FovSyncedFromGame = false;
     ULONGLONG g_LastFovScanMs = 0;
 
     // Camera cache
@@ -148,6 +149,29 @@ namespace {
     }
 
     // ---------- Glow ----------
+    void HsvToRgb(float h, float s, float v, float& outR, float& outG, float& outB) {
+        if (s <= 0.0f) {
+            outR = outG = outB = v;
+            return;
+        }
+        float hh = std::fmod(h, 1.0f);
+        if (hh < 0.0f) hh += 1.0f;
+        hh *= 6.0f;
+        int sector = static_cast<int>(hh);
+        float frac = hh - static_cast<float>(sector);
+        float p = v * (1.0f - s);
+        float q = v * (1.0f - s * frac);
+        float t = v * (1.0f - s * (1.0f - frac));
+        switch (sector) {
+            case 0:  outR = v; outG = t; outB = p; break;
+            case 1:  outR = q; outG = v; outB = p; break;
+            case 2:  outR = p; outG = v; outB = t; break;
+            case 3:  outR = p; outG = q; outB = v; break;
+            case 4:  outR = t; outG = p; outB = v; break;
+            default: outR = v; outG = p; outB = q; break;
+        }
+    }
+
     void UpdateGlow() {
         uintptr_t glowMgr = Root(Offsets::GlowManager);
         if (!glowMgr) glowMgr = Root(0x5E99BE0);
@@ -181,10 +205,23 @@ namespace {
             g_HasGlowBackup = true;
         }
 
+        float r = g_Settings.glow.glowRed;
+        float g = g_Settings.glow.glowGreen;
+        float b = g_Settings.glow.glowBlue;
+
+        if (g_Settings.glow.rainbowGlow) {
+            double tSec = static_cast<double>(GetTickCount64()) / 1000.0;
+            float hue = static_cast<float>(std::fmod(tSec * static_cast<double>(g_Settings.glow.rainbowSpeed), 1.0));
+            HsvToRgb(hue, 1.0f, 1.0f, r, g, b);
+            g_Settings.glow.glowRed = r;
+            g_Settings.glow.glowGreen = g;
+            g_Settings.glow.glowBlue = b;
+        }
+
         // HDR-versterking (* 4.0f) zodat de glow helder door muren heen zichtbaar is
-        SafeWrite(glowObj + Offsets::GlowRed, g_Settings.glow.glowRed * 4.0f);
-        SafeWrite(glowObj + Offsets::GlowGreen, g_Settings.glow.glowGreen * 4.0f);
-        SafeWrite(glowObj + Offsets::GlowBlue, g_Settings.glow.glowBlue * 4.0f);
+        SafeWrite(glowObj + Offsets::GlowRed, r * 4.0f);
+        SafeWrite(glowObj + Offsets::GlowGreen, g * 4.0f);
+        SafeWrite(glowObj + Offsets::GlowBlue, b * 4.0f);
         SafeWrite(glowObj + Offsets::GlowAlpha, g_Settings.glow.glowAlpha);
         SafeWrite(glowObj + Offsets::GlowAlpha2, g_Settings.glow.glowAlpha);
         SafeWrite(glowObj + Offsets::GlowDistance, g_Settings.glow.glowDistance);
@@ -229,6 +266,19 @@ namespace {
     }
 
     void UpdateFov() {
+        uintptr_t sm = Root(Offsets::SettingsManager);
+        if (!sm) sm = Root(0x5E3D6E8);
+
+        // Synchroniseer de slider éénmalig met de echte in-game FOV (standaard 60 deg) voordat de gebruiker hem aanpast
+        if (!g_FovSyncedFromGame && !g_UserModifiedFov && sm && Offsets::FovSetting != 0) {
+            float gameFov = 0.0f;
+            if (SafeRead(sm + Offsets::FovSetting, gameFov) && gameFov >= 60.0f && gameFov <= 140.0f) {
+                g_Settings.camera.cameraFov = gameFov;
+                g_LastSliderFov = gameFov;
+                g_FovSyncedFromGame = true;
+            }
+        }
+
         float sliderFov = g_Settings.camera.cameraFov;
         if (sliderFov < 60.0f || sliderFov > 140.0f) return;
 
@@ -242,9 +292,6 @@ namespace {
 
         if (!g_UserModifiedFov) return;
 
-        uintptr_t sm = Root(Offsets::SettingsManager);
-        if (!sm) sm = Root(0x5E3D6E8);
-
         if (sm && Offsets::FovSetting != 0) {
             SafeWrite(sm + Offsets::FovSetting, sliderFov);
         }
@@ -257,7 +304,7 @@ namespace {
                 if (g_FovScaleBackup <= 0.01f) {
                     g_FovScaleBackup = curWorld;
                 }
-                float desiredScale = std::clamp(g_FovScaleBackup * (sliderFov / 90.0f), 0.65f, 1.85f);
+                float desiredScale = std::clamp(g_FovScaleBackup * (sliderFov / 60.0f), 0.65f, 2.35f);
                 SafeWrite(live + 0x38, desiredScale);
                 g_HipfireScale38 = desiredScale;
             }
@@ -286,15 +333,15 @@ namespace {
     }
 
     std::pair<float, float> GetStableFovTangents(float aspectRatio) {
-        float vFovDeg = 60.0f;
-        uintptr_t sm = Root(Offsets::SettingsManager);
-        if (!sm) sm = Root(0x5E3D6E8);
+        float vFovDeg = std::clamp(g_Settings.camera.cameraFov, 60.0f, 140.0f);
 
-        float deg = 0.0f;
-        if (sm && Offsets::FovSetting != 0 && SafeRead(sm + Offsets::FovSetting, deg) && deg >= 55.0f && deg <= 150.0f) {
-            vFovDeg = deg;
-        } else if (g_UserModifiedFov && g_Settings.camera.cameraFov >= 55.0f && g_Settings.camera.cameraFov <= 150.0f) {
-            vFovDeg = g_Settings.camera.cameraFov;
+        if (!g_UserModifiedFov) {
+            uintptr_t sm = Root(Offsets::SettingsManager);
+            if (!sm) sm = Root(0x5E3D6E8);
+            float deg = 0.0f;
+            if (sm && Offsets::FovSetting != 0 && SafeRead(sm + Offsets::FovSetting, deg) && deg >= 55.0f && deg <= 150.0f) {
+                vFovDeg = deg;
+            }
         }
 
         bool isAds = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
@@ -989,13 +1036,9 @@ CameraViewData ReadLiveRenderCamera(float screenW, float screenH) {
         }
 
         if (!hasLiveFov) {
-            float vFovDeg = std::clamp(g_Settings.camera.cameraFov, 60.0f, 140.0f);
-            bool isAds = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-            float zoomScale = ResolveLiveZoomScale(ResolveLiveFovBase(), isAds);
-            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-            float tanHalfV = std::tan(vFovDeg * 0.5f * kDegToRad) * zoomScale;
-            fx = tanHalfV * aspect;
-            fy = tanHalfV;
+            auto stableFov = GetStableFovTangents(aspect);
+            fx = stableFov.first;
+            fy = stableFov.second;
         }
 
         out.fovX = fx;

@@ -138,11 +138,13 @@ struct UtilityEspSettings {
 };
 
 struct CameraSettings {
-    float cameraFov = 90.0f;
+    float cameraFov = 60.0f;
 };
 
 struct GlowSettings {
     bool enabled = false;
+    bool rainbowGlow = false;
+    float rainbowSpeed = 0.5f;
     float glowRed = 0.85f;
     float glowGreen = 0.15f;
     float glowBlue = 0.22f;

@@ -239,6 +239,13 @@ namespace {
         auto& s = g_Settings.glow;
         UITheme::BeginSectionCard("glow_main", "ENGINE GLOW MANAGER");
         UITheme::ToggleSwitch("Enable Glow", &s.enabled);
+        UITheme::ToggleSwitch("Rainbow Glow", &s.rainbowGlow);
+        if (s.rainbowGlow) {
+            ImGui::SliderFloat("Rainbow Speed", &s.rainbowSpeed, 0.1f, 3.0f, "%.2f Hz");
+        }
+        ImGui::ColorButton("##GlowPreview", ImVec4(s.glowRed, s.glowGreen, s.glowBlue, s.glowAlpha), ImGuiColorEditFlags_NoTooltip, ImVec2(24, 24));
+        ImGui::SameLine();
+        ImGui::TextColored(UITheme::TextSecondary, s.rainbowGlow ? "Active Rainbow Color" : "Active Glow Color");
         ImGui::SliderFloat("Glow Red", &s.glowRed, 0.0f, 1.0f, "%.2f");
         ImGui::SliderFloat("Glow Green", &s.glowGreen, 0.0f, 1.0f, "%.2f");
         ImGui::SliderFloat("Glow Blue", &s.glowBlue, 0.0f, 1.0f, "%.2f");
