@@ -83,7 +83,7 @@ namespace {
         UITheme::ToggleSwitch("Enable Aimbot", &s.enabled);
         UITheme::HotkeySelector(s.aimKey);
         ImGui::SliderFloat("FOV Radius", &s.fov, 1.0f, 180.0f, "%.1f deg");
-        ImGui::SliderFloat("Smoothness", &s.smoothness, 1.0f, 20.0f, "%.1f");
+        ImGui::SliderFloat("Smoothness (0 = Instant)", &s.smoothness, 0.0f, 20.0f, "%.1f");
         const char* bones[] = { "Head", "Neck", "Chest" };
         ImGui::Combo("Target Bone", &s.aimBone, bones, IM_ARRAYSIZE(bones));
         UITheme::EndSectionCard();

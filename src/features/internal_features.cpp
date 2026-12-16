@@ -47,6 +47,7 @@ namespace {
     double g_AccumY = 0.0;
     ULONGLONG g_LastTriggerShotMs = 0;
     ULONGLONG g_TargetAcquiredMs = 0;
+    uintptr_t g_LockedAimTarget = 0;
     uintptr_t g_LastTriggerTarget = 0;
     float g_SpinYaw = 0.0f;
 
@@ -149,6 +150,7 @@ namespace {
     // ---------- Glow ----------
     void UpdateGlow() {
         uintptr_t glowMgr = Root(Offsets::GlowManager);
+        if (!glowMgr) glowMgr = Root(0x5E99BE0);
         if (!glowMgr) glowMgr = Root(0x5E3F4E8);
         uintptr_t glowObj = glowMgr ? SafeReadPtr(glowMgr + Offsets::GlowBase) : 0;
 
@@ -179,13 +181,14 @@ namespace {
             g_HasGlowBackup = true;
         }
 
-        SafeWrite(glowObj + Offsets::GlowRed,          g_Settings.glow.glowRed);
-        SafeWrite(glowObj + Offsets::GlowGreen,        g_Settings.glow.glowGreen);
-        SafeWrite(glowObj + Offsets::GlowBlue,         g_Settings.glow.glowBlue);
-        SafeWrite(glowObj + Offsets::GlowAlpha,        g_Settings.glow.glowAlpha);
-        SafeWrite(glowObj + Offsets::GlowAlpha2,       g_Settings.glow.glowAlpha);
-        SafeWrite(glowObj + Offsets::GlowDistance,     0.0f);
-        SafeWrite(glowObj + Offsets::GlowDistance + 4, g_Settings.glow.glowDistance);
+        // HDR-versterking (* 4.0f) zodat de glow helder door muren heen zichtbaar is
+        SafeWrite(glowObj + Offsets::GlowRed, g_Settings.glow.glowRed * 4.0f);
+        SafeWrite(glowObj + Offsets::GlowGreen, g_Settings.glow.glowGreen * 4.0f);
+        SafeWrite(glowObj + Offsets::GlowBlue, g_Settings.glow.glowBlue * 4.0f);
+        SafeWrite(glowObj + Offsets::GlowAlpha, g_Settings.glow.glowAlpha);
+        SafeWrite(glowObj + Offsets::GlowAlpha2, g_Settings.glow.glowAlpha);
+        SafeWrite(glowObj + Offsets::GlowDistance, g_Settings.glow.glowDistance);
+        SafeWrite(glowObj + 0x134, 0.0f);
     }
 
     // ---------- Live FOV (veilig voor ADS + FOV-slider) ----------
@@ -686,6 +689,7 @@ namespace {
         if (!g_Settings.aimbot.enabled || !g_Settings.aimbot.aimKey.IsActive() || !cam.valid) {
             g_AccumX = 0.0;
             g_AccumY = 0.0;
+            g_LockedAimTarget = 0;
             return;
         }
 
@@ -694,44 +698,91 @@ namespace {
 
         float bestScore = 1e9f;
         Vec2 bestScreen{};
+        uintptr_t bestEntity = 0;
         bool foundTarget = false;
 
-        for (const auto& ent : entities) {
-            if (ent.health <= 0) continue;
-            if (g_Settings.aimbot.teamSelection == 0 && ent.isFriendly) continue;
-            if (g_Settings.aimbot.teamSelection == 1 && !ent.isFriendly) continue;
-            if (g_Settings.aimbot.visibilityCheck && !ent.isVisible) continue;
+        // 1. Probeer eerst vast te blijven houden op het huidige vergrendelde doelwit
+        if (g_LockedAimTarget != 0) {
+            for (const auto& ent : entities) {
+                if (ent.entityAddress != g_LockedAimTarget || ent.health <= 0) continue;
+                if (g_Settings.aimbot.teamSelection == 0 && ent.isFriendly) break;
+                if (g_Settings.aimbot.teamSelection == 1 && !ent.isFriendly) break;
+                if (g_Settings.aimbot.visibilityCheck && !ent.isVisible) break;
+                if (cam.translation.DistanceTo(ent.headPos) > g_Settings.aimbot.maxTargetDistance) break;
 
-            float dist3D = cam.translation.DistanceTo(ent.headPos);
-            if (dist3D > g_Settings.aimbot.maxTargetDistance) continue;
+                Vec3 aimWorld = SelectAimBone(ent, g_Settings.aimbot.aimBone);
+                Vec2 sp{};
+                if (EspRenderer::WorldToScreen(aimWorld, cam, screenW, screenH, sp)) {
+                    float crossDist = std::hypot(sp.x - center.x, sp.y - center.y);
+                    if (crossDist <= fovRadiusPx * 1.4f) {
+                        bestScreen = sp;
+                        bestEntity = ent.entityAddress;
+                        foundTarget = true;
+                    }
+                }
+                break;
+            }
+        }
 
-            Vec3 aimWorld = SelectAimBone(ent, g_Settings.aimbot.aimBone);
-            Vec2 sp{};
-            if (!EspRenderer::WorldToScreen(aimWorld, cam, screenW, screenH, sp)) continue;
+        // 2. Zoek nieuw doelwit binnen de FOV-cirkel als er nog geen lock is
+        if (!foundTarget) {
+            g_LockedAimTarget = 0;
+            for (const auto& ent : entities) {
+                if (ent.health <= 0) continue;
+                if (g_Settings.aimbot.teamSelection == 0 && ent.isFriendly) continue;
+                if (g_Settings.aimbot.teamSelection == 1 && !ent.isFriendly) continue;
+                if (g_Settings.aimbot.visibilityCheck && !ent.isVisible) continue;
 
-            float crossDist = std::hypot(sp.x - center.x, sp.y - center.y);
-            if (crossDist > fovRadiusPx) continue;
+                float dist3D = cam.translation.DistanceTo(ent.headPos);
+                if (dist3D > g_Settings.aimbot.maxTargetDistance) continue;
 
-            float score = crossDist;
-            if (g_Settings.aimbot.targetPriority == 1) score = dist3D;
-            else if (g_Settings.aimbot.targetPriority == 2) score = static_cast<float>(ent.health);
+                Vec3 aimWorld = SelectAimBone(ent, g_Settings.aimbot.aimBone);
+                Vec2 sp{};
+                if (!EspRenderer::WorldToScreen(aimWorld, cam, screenW, screenH, sp)) continue;
 
-            if (score < bestScore) {
-                bestScore = score;
-                bestScreen = sp;
-                foundTarget = true;
+                float crossDist = std::hypot(sp.x - center.x, sp.y - center.y);
+                if (crossDist > fovRadiusPx) continue;
+
+                float score = crossDist;
+                if (g_Settings.aimbot.targetPriority == 1) score = dist3D;
+                else if (g_Settings.aimbot.targetPriority == 2) score = static_cast<float>(ent.health);
+
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestScreen = sp;
+                    bestEntity = ent.entityAddress;
+                    foundTarget = true;
+                }
             }
         }
 
         if (!foundTarget) {
             g_AccumX = 0.0;
             g_AccumY = 0.0;
+            g_LockedAimTarget = 0;
             return;
         }
 
-        float smooth = std::max(1.0f, g_Settings.aimbot.smoothness);
-        double dx = ((bestScreen.x - center.x) / smooth) * g_Settings.aimbot.horizontalSensitivity;
-        double dy = ((bestScreen.y - center.y) / smooth) * g_Settings.aimbot.verticalSensitivity;
+        g_LockedAimTarget = bestEntity;
+
+        double deltaPxX = static_cast<double>(bestScreen.x - center.x);
+        double deltaPxY = static_cast<double>(bestScreen.y - center.y);
+
+        double dx = 0.0;
+        double dy = 0.0;
+
+        if (g_Settings.aimbot.smoothness <= 0.05f) {
+            // Instant Lock (Smoothness = 0): directe snap zonder vertraging
+            g_AccumX = 0.0;
+            g_AccumY = 0.0;
+            dx = deltaPxX * static_cast<double>(g_Settings.aimbot.horizontalSensitivity);
+            dy = deltaPxY * static_cast<double>(g_Settings.aimbot.verticalSensitivity);
+        }
+        else {
+            float smooth = std::max(1.0f, g_Settings.aimbot.smoothness);
+            dx = (deltaPxX / smooth) * static_cast<double>(g_Settings.aimbot.horizontalSensitivity);
+            dy = (deltaPxY / smooth) * static_cast<double>(g_Settings.aimbot.verticalSensitivity);
+        }
 
         if (g_Settings.aimbot.recoilCompensation) {
             dy += static_cast<double>(g_Settings.aimbot.recoilStrengthY) * 0.45;
@@ -741,8 +792,8 @@ namespace {
         g_AccumX += dx;
         g_AccumY += dy;
 
-        LONG moveX = static_cast<LONG>(g_AccumX);
-        LONG moveY = static_cast<LONG>(g_AccumY);
+        LONG moveX = static_cast<LONG>(std::llround(g_AccumX));
+        LONG moveY = static_cast<LONG>(std::llround(g_AccumY));
         g_AccumX -= static_cast<double>(moveX);
         g_AccumY -= static_cast<double>(moveY);
 
@@ -912,7 +963,7 @@ CameraViewData ReadLiveRenderCamera(float screenW, float screenH) {
         if (!IsOrthonormalCamera(r, u, f, t)) return false;
 
         out.valid = true;
-        out.invertForward = true;
+        out.invertForward = (r.Cross(u).Dot(f) > 0.0f);
         out.right = r;
         out.up = u;
         out.forward = f;
@@ -921,42 +972,57 @@ CameraViewData ReadLiveRenderCamera(float screenW, float screenH) {
         float fx = 0.0f, fy = 0.0f;
         bool hasLiveFov = false;
 
-        // 1. Lees eerst de live FOV uit dit camera-object
-        float rx = 0.0f, ry = 0.0f;
-        if (SafeRead(obj + off + Offsets::CamFovXOffset, rx) &&
-            SafeRead(obj + off + Offsets::CamFovYOffset, ry) &&
-            TryInterpretFovPair(rx, ry, fx, fy)) {
-            hasLiveFov = true;
+        // Zoek live FOV op de bekende struct-offsets binnen het camera-object
+        const uintptr_t fovPairs[3][2] = {
+            { 0x370, 0x384 },
+            { off + Offsets::CamFovXOffset, off + Offsets::CamFovYOffset },
+            { (off >= 0x10 ? off - 0x10 : 0), (off >= 0x0C ? off - 0x0C : 0) }
+        };
+        for (const auto& pair : fovPairs) {
+            if (pair[0] == 0 || pair[1] == 0) continue;
+            float rx = 0.0f, ry = 0.0f;
+            if (SafeRead(obj + pair[0], rx) && SafeRead(obj + pair[1], ry) &&
+                TryInterpretFovPair(rx, ry, fx, fy)) {
+                hasLiveFov = true;
+                break;
+            }
         }
 
-        // 2. Als we via Profile-fallback keken, haal alsnog de live FOV op uit CameraManager
-        if (!hasLiveFov && !isMgr) {
-            hasLiveFov = ReadCameraManagerFov(fx, fy);
+        if (!hasLiveFov) {
+            float vFovDeg = std::clamp(g_Settings.camera.cameraFov, 60.0f, 140.0f);
+            bool isAds = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+            float zoomScale = ResolveLiveZoomScale(ResolveLiveFovBase(), isAds);
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            float tanHalfV = std::tan(vFovDeg * 0.5f * kDegToRad) * zoomScale;
+            fx = tanHalfV * aspect;
+            fy = tanHalfV;
         }
 
-        if (hasLiveFov) {
-            out.fovX = fx;
-            out.fovY = fy;
-        } else {
-            auto tangents = GetStableFovTangents(aspect);
-            out.fovX = tangents.first;
-            out.fovY = tangents.second;
-        }
+        out.fovX = fx;
+        out.fovY = fy;
 
         g_CachedCamObj = obj;
         g_CachedCamOff = off;
         g_CachedCamIsManager = isMgr;
-        g_CachedCamLabel = label + (hasLiveFov ? " | FOV[Live]" : " | FOV[FB]");
+        char fullLabel[128];
+        snprintf(fullLabel, sizeof(fullLabel), "%s+0x%llX | FOV[%s]",
+            label.c_str(), static_cast<unsigned long long>(off), hasLiveFov ? "Live" : "FB");
+        g_CachedCamLabel = fullLabel;
         g_Diag.cameraValid = true;
         g_Diag.cameraSource = g_CachedCamLabel;
         return true;
-    };
-
-    if (g_CachedCamObj != 0 && validateCandidate(g_CachedCamObj, g_CachedCamOff, g_CachedCamIsManager, g_CachedCamLabel.substr(0, g_CachedCamLabel.find(" |")))) {
-        return out;
-    }
+        };
 
     ULONGLONG now = GetTickCount64();
+
+    // Gebruik cache alleen als hij van CameraManager komt; als hij op Profile zat, blijf elke 150ms zoeken naar CamMgr
+    if (g_CachedCamObj != 0 && (g_CachedCamIsManager || (now - g_LastCamScanMs < 150))) {
+        std::string baseLbl = g_CachedCamLabel.substr(0, g_CachedCamLabel.find("+0x"));
+        if (validateCandidate(g_CachedCamObj, g_CachedCamOff, g_CachedCamIsManager, baseLbl)) {
+            return out;
+        }
+    }
+
     if (now - g_LastCamScanMs < 150 && g_CachedCamObj == 0) {
         g_Diag.cameraValid = false;
         g_Diag.cameraSource = "Zoeken naar camera...";
@@ -965,35 +1031,46 @@ CameraViewData ReadLiveRenderCamera(float screenW, float screenH) {
     g_LastCamScanMs = now;
     g_CachedCamObj = 0;
 
-    // 1. Directe RenderCamera uit CameraManager (0x51B8960 -> 0x40 -> 0x0)
-    const uintptr_t cmRvas[2] = { Offsets::CameraManager, 0x51B8960 };
+    auto scanCamStruct = [&](uintptr_t structPtr, bool isMgr, const std::string& label) -> bool {
+        if (!structPtr) return false;
+        const uintptr_t priorityOffs[] = { 0x7C0, 0x1C0, 0x1D0, 0x200, 0xD0, 0x1A0, 0x210, 0x140, 0x180, 0x130 };
+        for (uintptr_t off : priorityOffs) {
+            if (validateCandidate(structPtr, off, isMgr, label)) return true;
+        }
+        // Brede scan over de gehele RenderCamera-struct op orthonormale basisvectoren
+        for (uintptr_t off = 0x80; off <= 0x880; off += 0x10) {
+            if (validateCandidate(structPtr, off, isMgr, label)) return true;
+        }
+        return false;
+        };
+
+    // 1. Probeer alle bekende CameraManager pointer-chains
+    const uintptr_t cmRvas[3] = { Offsets::CameraManager, 0x5212488, 0x51B8960 };
     for (uintptr_t rva : cmRvas) {
         uintptr_t cm = Root(rva);
         if (!cm) continue;
-        uintptr_t p1 = SafeReadPtr(cm + 0x40);
-        uintptr_t p2 = p1 ? SafeReadPtr(p1 + 0x0) : 0;
-        if (p2) {
-            const uintptr_t offs[4] = { Offsets::CamRight, 0x1C0, 0x7C0, 0xD0 };
-            for (uintptr_t off : offs) {
-                if (validateCandidate(p2, off, true, "CamMgr->0x40->0x0")) return out;
-            }
-        }
+
+        uintptr_t p40 = SafeReadPtr(cm + 0x40);
+        uintptr_t p40_0 = p40 ? SafeReadPtr(p40 + 0x0) : 0;
+        if (scanCamStruct(p40_0, true, "CamMgr->0x40->0x0")) return out;
+
+        uintptr_t p0 = SafeReadPtr(cm + 0x0);
+        uintptr_t p0_40 = p0 ? SafeReadPtr(p0 + 0x40) : 0;
+        uintptr_t p0_40_0 = p0_40 ? SafeReadPtr(p0_40 + 0x0) : 0;
+        if (scanCamStruct(p0_40_0, true, "CamMgr->0x0->0x40->0x0")) return out;
+
+        if (scanCamStruct(p40, true, "CamMgr->0x40")) return out;
     }
 
-    // 2. Fallback via GameProfile (0x51B87B0 -> 0x78 -> 0x0 -> 0x130)
-    const uintptr_t profRvas[2] = { Offsets::GameProfile, 0x51B87B0 };
+    // 2. Nood-fallback via GameProfile
+    const uintptr_t profRvas[3] = { Offsets::GameProfile, 0x5212338, 0x51B87B0 };
     for (uintptr_t rva : profRvas) {
         uintptr_t gp = Root(rva);
         if (!gp) continue;
         uintptr_t p1 = SafeReadPtr(gp + 0x78);
         uintptr_t p2 = p1 ? SafeReadPtr(p1 + 0x0) : 0;
         uintptr_t camObj = p2 ? SafeReadPtr(p2 + 0x130) : 0;
-        if (camObj) {
-            const uintptr_t offs[3] = { 0xD0, 0x1C0, 0x420 };
-            for (uintptr_t off : offs) {
-                if (validateCandidate(camObj, off, false, "Profile->0x130")) return out;
-            }
-        }
+        if (scanCamStruct(camObj, false, "Profile->0x130")) return out;
     }
 
     g_Diag.cameraValid = false;
