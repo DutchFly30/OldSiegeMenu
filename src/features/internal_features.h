@@ -21,6 +21,7 @@ struct GameEntityInfo {
     int health = 100;
     int teamId = -1;
     bool isFriendly = false;
+    bool isHostage = false;
     bool isBot = false;
     bool isVisible = true;
     bool hasRealSkeleton = false;

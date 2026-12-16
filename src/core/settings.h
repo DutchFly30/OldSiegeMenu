@@ -36,6 +36,8 @@ struct AimbotSettings {
     int aimBone = 0; // 0=Head, 1=Neck, 2=Chest
     int targetPriority = 0; // 0=Closest to Crosshair, 1=Lowest Distance, 2=Lowest Health
     int teamSelection = 0;  // 0=Enemies Only, 1=Friendlies Only, 2=All Players
+    bool ignoreTeammates = true;
+    bool ignoreHostage = true;
     bool visibilityCheck = true;
     float maxTargetDistance = 150.0f;
     bool drawFovCircle = true;
@@ -54,6 +56,8 @@ struct SilentAimSettings {
     float maxDistance = 120.0f;
     int boneSelection = 0;
     int teamFilter = 0;
+    bool ignoreTeammates = true;
+    bool ignoreHostage = true;
     bool visibilityFilter = true;
     bool autoFire = false;
 
@@ -116,6 +120,8 @@ struct TriggerbotSettings {
     int reactionDelayMs = 45;
     float maxDistance = 100.0f;
     int teamFilter = 0;
+    bool ignoreTeammates = true;
+    bool ignoreHostage = true;
     bool visibilityFilter = true;
 };
 
@@ -138,7 +144,9 @@ struct UtilityEspSettings {
 };
 
 struct CameraSettings {
-    float cameraFov = 60.0f;
+    float cameraFov = 90.0f;
+    bool customWeaponFov = false;
+    float weaponFovScale = 1.0f; // 1.00x = standaard, hoger = gun verder naar voren
 };
 
 struct GlowSettings {
