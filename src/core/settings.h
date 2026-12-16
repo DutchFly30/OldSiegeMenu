@@ -34,18 +34,12 @@ struct AimbotSettings {
     float fov = 45.0f;
     float smoothness = 6.5f;
     int aimBone = 0; // 0=Head, 1=Neck, 2=Chest
-    bool headBoneEnabled = true;
-    bool neckBoneEnabled = true;
-    bool chestBoneEnabled = false;
-    bool closestTargetSelection = true;
     int targetPriority = 0; // 0=Closest to Crosshair, 1=Lowest Distance, 2=Lowest Health
     int teamSelection = 0;  // 0=Enemies Only, 1=Friendlies Only, 2=All Players
     bool visibilityCheck = true;
     float maxTargetDistance = 150.0f;
     bool drawFovCircle = true;
     Vec4Color fovCircleColor{ 217, 38, 56, 200 };
-    bool aimPrediction = false;
-    float predictionScale = 1.0f;
     bool recoilCompensation = false;
     float recoilStrengthX = 0.0f;
     float recoilStrengthY = 0.0f;
@@ -58,17 +52,15 @@ struct SilentAimSettings {
     HotkeyBind activationKey{ "Silent Aim Activation", VK_XBUTTON1, HotkeyMode::Hold };
     float fov = 25.0f;
     float maxDistance = 120.0f;
-    int targetSelection = 0;
     int boneSelection = 0;
     int teamFilter = 0;
-    int targetPriority = 0;
     bool visibilityFilter = true;
     bool autoFire = false;
 
-    // Internal-only Anti-Aim / Spinbot (loopt op command-angles zonder eigen camera te draaien)
+    // Internal-only Anti-Aim / Spinbot
     bool spinbotEnabled = false;
-    float spinSpeed = 720.0f;     // graden per seconde
-    float pitchAngle = 89.0f;     // omlaag kijken voor derde persoon / server
+    float spinSpeed = 720.0f;
+    float pitchAngle = 89.0f;
     bool jitterYaw = false;
 };
 
@@ -108,16 +100,12 @@ struct TeamCheckSettings {
     bool enabled = true;
     bool friendlyFilter = false;
     bool enemyFilter = true;
-    int teamIdentificationMode = 0; // 0=Game Team ID, 1=Attacker/Defender, 2=Squad
-    Vec4Color teamColor{ 66, 135, 245, 255 };
     Vec4Color enemyColor{ 217, 38, 56, 255 };
     Vec4Color friendlyColor{ 46, 204, 113, 255 };
 };
 
 struct WallCheckSettings {
     bool enabled = true;
-    bool visibilityIndicator = true;
-    int visibilityStatusMode = 0; // 0=Ray / Spotted State, 1=Line-of-Sight, 2=Hybrid
     Vec4Color visibleTargetColor{ 46, 204, 113, 255 };
     Vec4Color occludedTargetColor{ 217, 38, 56, 220 };
 };
@@ -126,10 +114,8 @@ struct TriggerbotSettings {
     bool enabled = false;
     HotkeyBind activationKey{ "Triggerbot Activation", VK_LMENU, HotkeyMode::Hold };
     int reactionDelayMs = 45;
-    int randomDelayMs = 20;
     float maxDistance = 100.0f;
     int teamFilter = 0;
-    int triggerMode = 0; // 0=Single Shot, 1=Burst, 2=Full Auto
     bool visibilityFilter = true;
 };
 
@@ -141,7 +127,6 @@ struct UtilityEspSettings {
     bool explosiveGadgetIndicators = true;
     bool deployableGadgetIndicators = true;
     bool utilityLabels = true;
-    bool utilityVisibility = true;
     bool debugGadgetScan = false;
     float utilityDistance = 75.0f;
 
@@ -154,12 +139,6 @@ struct UtilityEspSettings {
 
 struct CameraSettings {
     float cameraFov = 90.0f;
-    float cameraSensitivity = 1.0f;
-    float cameraSmoothing = 4.0f;
-    float cameraDistance = 2.5f;
-    bool thirdPersonCamera = false;
-    bool freeCamera = false;
-    bool spectatorCamera = false;
 };
 
 struct GlowSettings {
@@ -169,10 +148,6 @@ struct GlowSettings {
     float glowBlue = 0.22f;
     float glowAlpha = 0.85f;
     float glowDistance = 120.0f;
-
-    Vec4Color primaryGlowColor{ 217, 38, 56, 217 };
-    Vec4Color enemyGlowColor{ 217, 38, 56, 230 };
-    Vec4Color friendlyGlowColor{ 46, 204, 113, 210 };
 };
 
 struct MiscSettings {
@@ -181,15 +156,8 @@ struct MiscSettings {
     float crosshairSize = 10.0f;
     float crosshairThickness = 2.0f;
     HotkeyBind menuHotkey{ "Toggle Menu", VK_INSERT, HotkeyMode::Toggle };
-    bool streamerMode = false;
     bool fpsDisplay = true;
-    bool notifications = true;
     float interfaceScaling = 1.0f;
-
-    // Internal Weapon Mods (lokaal geheugen)
-    bool noSpread = false;
-    float spreadMultiplier = 0.0f;
-    bool noRecoil = false;
 };
 
 struct MenuSettings {

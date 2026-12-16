@@ -1,10 +1,14 @@
 #include <Windows.h>
 #include "hooks/dx11_hook.h"
+#include "features/internal_features.h"
 
 namespace {
     HMODULE g_hModule = nullptr;
 
     DWORD WINAPI MainThread(LPVOID) {
+        // Verifieer offsets op achtergrondthread zodat de DX11 render-thread nooit bevriest
+        InternalFeatures::Initialize();
+
         if (!DX11Hook::Initialize()) {
             FreeLibraryAndExitThread(g_hModule, 1);
             return 1;

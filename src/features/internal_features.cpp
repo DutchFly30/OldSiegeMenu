@@ -25,7 +25,8 @@ namespace {
     uintptr_t g_CachedLiveFovBase = 0;
     float g_FovScaleBackup = 0.0f;
     float g_HipfireScale38 = 0.0f;
-    float g_LastResolvedFovDeg = 60.0f;
+    float g_LastSliderFov = -1.0f;
+    bool g_UserModifiedFov = false;
     ULONGLONG g_LastFovScanMs = 0;
 
     // Camera cache
@@ -148,9 +149,7 @@ namespace {
     // ---------- Glow ----------
     void UpdateGlow() {
         uintptr_t glowMgr = Root(Offsets::GlowManager);
-        if (!glowMgr) {
-            glowMgr = Root(0x5E3F4E8);
-        }
+        if (!glowMgr) glowMgr = Root(0x5E3F4E8);
         uintptr_t glowObj = glowMgr ? SafeReadPtr(glowMgr + Offsets::GlowBase) : 0;
 
         const uintptr_t backupOffs[7] = { 0x110, 0x114, 0x118, 0x11C, 0x130, 0x134, 0x138 };
@@ -189,11 +188,11 @@ namespace {
         SafeWrite(glowObj + Offsets::GlowDistance + 4, g_Settings.glow.glowDistance);
     }
 
-    // ---------- Live FOV ----------
+    // ---------- Live FOV (veilig voor ADS + FOV-slider) ----------
     uintptr_t ResolveLiveFovBase() {
         if (g_CachedLiveFovBase != 0) {
             float test = 0.0f;
-            if (SafeRead(g_CachedLiveFovBase + 0x38, test) && test >= 0.15f && test <= 2.4f) {
+            if (SafeRead(g_CachedLiveFovBase + 0x38, test) && test >= 0.12f && test <= 2.6f) {
                 return g_CachedLiveFovBase;
             }
             g_CachedLiveFovBase = 0;
@@ -203,7 +202,7 @@ namespace {
         if (now - g_LastFovScanMs < 500) return 0;
         g_LastFovScanMs = now;
 
-        const uintptr_t rvas[3] = { Offsets::FovManager, 0x5225270, 0x51CB730 };
+        const uintptr_t rvas[2] = { Offsets::FovManager, 0x51CB730 };
         for (uintptr_t rva : rvas) {
             uintptr_t fm = Root(rva);
             if (!fm) continue;
@@ -211,14 +210,14 @@ namespace {
             uintptr_t p1 = SafeReadPtr(fm + 0x28);
             uintptr_t p2 = p1 ? SafeReadPtr(p1 + 0x0) : 0;
             float val = 0.0f;
-            if (p2 && SafeRead(p2 + 0x38, val) && val >= 0.15f && val <= 2.4f) {
+            if (p2 && SafeRead(p2 + 0x38, val) && val >= 0.12f && val <= 2.6f) {
                 g_CachedLiveFovBase = p2;
                 return p2;
             }
 
             uintptr_t alt1 = SafeReadPtr(fm + 0x0);
             uintptr_t alt2 = alt1 ? SafeReadPtr(alt1 + 0x28) : 0;
-            if (alt2 && SafeRead(alt2 + 0x38, val) && val >= 0.15f && val <= 2.4f) {
+            if (alt2 && SafeRead(alt2 + 0x38, val) && val >= 0.12f && val <= 2.6f) {
                 g_CachedLiveFovBase = alt2;
                 return alt2;
             }
@@ -227,49 +226,58 @@ namespace {
     }
 
     void UpdateFov() {
-        float worldFov = g_Settings.camera.cameraFov;
-        if (worldFov < 55.0f || worldFov > 150.0f) return;
+        float sliderFov = g_Settings.camera.cameraFov;
+        if (sliderFov < 60.0f || sliderFov > 140.0f) return;
+
+        if (g_LastSliderFov < 0.0f) {
+            g_LastSliderFov = sliderFov;
+        } else if (std::fabs(sliderFov - g_LastSliderFov) > 0.05f) {
+            g_LastSliderFov = sliderFov;
+            g_UserModifiedFov = true;
+            g_HipfireScale38 = 0.0f;
+        }
+
+        if (!g_UserModifiedFov) return;
 
         uintptr_t sm = Root(Offsets::SettingsManager);
-        if (!sm) sm = Root(0x51DEE68);
         if (!sm) sm = Root(0x5E3D6E8);
 
-        uintptr_t sAddr = (sm && Offsets::FovSetting != 0) ? (sm + Offsets::FovSetting) : 0;
-        if (sAddr) {
-            SafeWrite(sAddr, worldFov);
+        if (sm && Offsets::FovSetting != 0) {
+            SafeWrite(sm + Offsets::FovSetting, sliderFov);
         }
 
         uintptr_t live = ResolveLiveFovBase();
-        if (live != 0 && sAddr == 0) {
+        if (live != 0) {
             bool isAds = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
             float curWorld = 0.0f;
-            if (!isAds && SafeRead(live + 0x38, curWorld) && curWorld >= 0.4f && curWorld <= 2.4f) {
-                if (g_FovScaleBackup == 0.0f) g_FovScaleBackup = curWorld;
-                float worldScale = std::clamp(worldFov / 90.0f, 0.65f, 1.75f);
-                SafeWrite(live + 0x38, worldScale);
+            if (!isAds && SafeRead(live + 0x38, curWorld) && curWorld >= 0.45f && curWorld <= 2.4f) {
+                if (g_FovScaleBackup <= 0.01f) {
+                    g_FovScaleBackup = curWorld;
+                }
+                float desiredScale = std::clamp(g_FovScaleBackup * (sliderFov / 90.0f), 0.65f, 1.85f);
+                SafeWrite(live + 0x38, desiredScale);
+                g_HipfireScale38 = desiredScale;
             }
         }
     }
 
-    float ResolveLiveZoomScale(uintptr_t liveFovBase, float vFovDeg, bool isAds) {
+    float ResolveLiveZoomScale(uintptr_t liveFovBase, bool isAds) {
         if (!liveFovBase) return 1.0f;
         float curScale = 0.0f;
-        if (!SafeRead(liveFovBase + 0x38, curScale) || curScale < 0.15f || curScale > 2.4f) {
+        if (!SafeRead(liveFovBase + 0x38, curScale) || curScale < 0.12f || curScale > 2.6f) {
             return 1.0f;
         }
 
-        float expectedHip = g_FovScaleBackup > 0.4f
-            ? g_FovScaleBackup
-            : std::clamp(vFovDeg / 90.0f, 0.65f, 1.75f);
-
-        if (!isAds && std::fabs(curScale - expectedHip) <= 0.12f) {
-            g_HipfireScale38 = curScale;
+        if (!isAds) {
+            if (curScale >= 0.55f && curScale <= 2.2f) {
+                g_HipfireScale38 = curScale;
+            }
             return 1.0f;
         }
 
-        float hipBase = g_HipfireScale38 > 0.4f ? g_HipfireScale38 : expectedHip;
-        if (curScale < hipBase - 0.02f) {
-            return std::clamp(curScale / hipBase, 0.20f, 1.0f);
+        float hipBase = (g_HipfireScale38 >= 0.55f) ? g_HipfireScale38 : 1.0f;
+        if (curScale < hipBase - 0.01f) {
+            return std::clamp(curScale / hipBase, 0.15f, 1.0f);
         }
         return 1.0f;
     }
@@ -277,36 +285,54 @@ namespace {
     std::pair<float, float> GetStableFovTangents(float aspectRatio) {
         float vFovDeg = 60.0f;
         uintptr_t sm = Root(Offsets::SettingsManager);
-        if (!sm) sm = Root(0x51DEE68);
         if (!sm) sm = Root(0x5E3D6E8);
 
         float deg = 0.0f;
-        if (sm && Offsets::FovSetting != 0 && SafeRead(sm + Offsets::FovSetting, deg) && deg >= 50.0f && deg <= 160.0f) {
+        if (sm && Offsets::FovSetting != 0 && SafeRead(sm + Offsets::FovSetting, deg) && deg >= 55.0f && deg <= 150.0f) {
             vFovDeg = deg;
-        } else if (g_Settings.camera.cameraFov >= 50.0f && g_Settings.camera.cameraFov <= 160.0f) {
+        } else if (g_UserModifiedFov && g_Settings.camera.cameraFov >= 55.0f && g_Settings.camera.cameraFov <= 150.0f) {
             vFovDeg = g_Settings.camera.cameraFov;
         }
-        g_LastResolvedFovDeg = vFovDeg;
 
         bool isAds = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-        float zoomScale = ResolveLiveZoomScale(ResolveLiveFovBase(), vFovDeg, isAds);
+        float zoomScale = ResolveLiveZoomScale(ResolveLiveFovBase(), isAds);
 
         constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
         float tanHalfV = std::tan(vFovDeg * 0.5f * kDegToRad) * zoomScale;
-        float aspect = (aspectRatio >= 1.1f && aspectRatio <= 3.6f) ? aspectRatio : 1.7778f;
+        float aspect = (aspectRatio >= 1.1f && aspectRatio <= 3.65f) ? aspectRatio : 1.7778f;
         return { tanHalfV * aspect, tanHalfV };
     }
 
-    bool TryInterpretFovPair(float rawX, float rawY, float targetAspect, float& outFx, float& outFy) {
+    // Accepteer live RenderCamera FOV voor ELKE aspect ratio (4:3 stretched, 16:10, 16:9, 21:9) en ELKE zoom (1x, 1.5x, 2.5x ACOG, Glaz)
+    bool TryInterpretFovPair(float rawX, float rawY, float& outFx, float& outFy) {
+        if (!std::isfinite(rawX) || !std::isfinite(rawY)) return false;
         float ax = std::fabs(rawX);
         float ay = std::fabs(rawY);
-        bool isAds = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-        float minFy = isAds ? 0.14f : 0.52f;
+        if (ax < 0.08f || ax > 4.2f || ay < 0.05f || ay > 2.6f) return false;
 
-        if (ax >= 0.25f && ax <= 3.6f && ay >= minFy && ay <= 2.2f) {
-            if (std::fabs((ax / ay) - targetAspect) <= 0.015f) {
-                outFx = ax;
-                outFy = ay;
+        float ratio = ax / ay;
+        if (ratio < 1.10f || ratio > 3.65f) return false;
+
+        outFx = ax;
+        outFy = ay;
+        return true;
+    }
+
+    bool ReadCameraManagerFov(float& outFx, float& outFy) {
+        uintptr_t cm = Root(Offsets::CameraManager);
+        if (!cm) cm = Root(0x51B8960);
+        if (!cm) return false;
+
+        uintptr_t p1 = SafeReadPtr(cm + 0x40);
+        uintptr_t p2 = p1 ? SafeReadPtr(p1 + 0x0) : 0;
+        if (!p2) return false;
+
+        const uintptr_t baseOffs[4] = { Offsets::CamRight, 0x1C0, 0x7C0, 0xD0 };
+        for (uintptr_t off : baseOffs) {
+            float rx = 0.0f, ry = 0.0f;
+            if (SafeRead(p2 + off + Offsets::CamFovXOffset, rx) &&
+                SafeRead(p2 + off + Offsets::CamFovYOffset, ry) &&
+                TryInterpretFovPair(rx, ry, outFx, outFy)) {
                 return true;
             }
         }
@@ -319,7 +345,7 @@ namespace {
             uintptr_t p = SafeReadPtr(entity + Offsets::EntityPawn);
             if (p) return p;
         }
-        if (Offsets::EntityChain1 != 0) {
+        if (Offsets::EntityChain1 != 0 && Offsets::EntityChain3 != 0) {
             uintptr_t c1 = SafeReadPtr(entity + Offsets::EntityChain1);
             uintptr_t c2 = c1 ? SafeReadPtr(c1 + Offsets::EntityChain2) : 0;
             uintptr_t c3 = c2 ? SafeReadPtr(c2 + Offsets::EntityChain3) : 0;
@@ -328,166 +354,462 @@ namespace {
         return 0;
     }
 
-    uintptr_t ResolveSkeleton(uintptr_t pawn, uintptr_t entity) {
-        uintptr_t mainComp = pawn ? SafeReadPtr(pawn + 0xD8) : 0;
-        uintptr_t skel = mainComp ? SafeReadPtr(mainComp + 0xD0) : 0;
-        if (skel) return skel;
-
-        if (entity) {
-            uintptr_t entSkel = SafeReadPtr(entity + 0x20);
-            if (entSkel) return entSkel;
-        }
-        return pawn ? SafeReadPtr(pawn + 0x20) : 0;
-    }
-
     void RefreshLocalPlayer() {
         ULONGLONG now = GetTickCount64();
-        if (now - g_LastLocalCheckMs < 600 && g_CachedLocalEnt != 0) return;
+        if (now - g_LastLocalCheckMs < 250 && g_CachedLocalEnt != 0) return;
         g_LastLocalCheckMs = now;
 
-        uintptr_t gp = Root(Offsets::GameProfile);
-        if (!gp) gp = Root(0x51B87B0);
-        if (!gp) {
-            g_CachedLocalEnt = 0;
-            g_CachedLocalPawn = 0;
-            return;
-        }
+        g_CachedLocalEnt = 0;
+        g_CachedLocalPawn = 0;
 
-        uintptr_t p1 = SafeReadPtr(gp + 0x78);
-        uintptr_t p2 = p1 ? SafeReadPtr(p1 + 0x0) : 0;
-        g_CachedLocalEnt = p2 ? SafeReadPtr(p2 + 0x28) : 0;
-        g_CachedLocalPawn = g_CachedLocalEnt ? ResolvePawnFromEntity(g_CachedLocalEnt) : 0;
+        const uintptr_t profRvas[2] = { Offsets::GameProfile, 0x51B87B0 };
+        for (uintptr_t rva : profRvas) {
+            uintptr_t gp = Root(rva);
+            if (!gp) continue;
+
+            uintptr_t p1 = SafeReadPtr(gp + 0x78);
+            uintptr_t p2 = p1 ? SafeReadPtr(p1 + 0x0) : 0;
+            uintptr_t localEnt = p2 ? SafeReadPtr(p2 + 0x28) : 0;
+            if (!localEnt && p2) localEnt = SafeReadPtr(p2 + 0x30);
+            if (localEnt) {
+                g_CachedLocalEnt = localEnt;
+                g_CachedLocalPawn = ResolvePawnFromEntity(localEnt);
+                return;
+            }
+        }
     }
 
-    uintptr_t ResolveSpottedComponent(uintptr_t pawn) {
-        if (!pawn) return 0;
-        if (g_SpottedCompCache.size() > 128) g_SpottedCompCache.clear();
+    int ReadEntityHealth(uintptr_t entity, uintptr_t pawn) {
+        const uintptr_t bases[2] = { pawn, entity };
+        const uintptr_t chain1Offs[3] = { 0x28, 0x18, 0x20 };
+        const uintptr_t chain2Offs[3] = { 0xD8, 0xB8, 0x118 };
+        const uintptr_t hpOffs[4]     = { 0x148, 0x168, 0x140, 0x170 };
 
-        auto it = g_SpottedCompCache.find(pawn);
-        if (it != g_SpottedCompCache.end()) return it->second;
-
-        uintptr_t mainComp = SafeReadPtr(pawn + 0xD8);
-        if (!mainComp) {
-            g_SpottedCompCache[pawn] = 0;
-            return 0;
+        for (uintptr_t b : bases) {
+            if (!b) continue;
+            for (uintptr_t c1 : chain1Offs) {
+                uintptr_t comp1 = SafeReadPtr(b + c1);
+                if (!comp1) continue;
+                for (uintptr_t c2 : chain2Offs) {
+                    uintptr_t comp2 = SafeReadPtr(comp1 + c2);
+                    if (!comp2) continue;
+                    for (uintptr_t ho : hpOffs) {
+                        int hp = 0;
+                        if (SafeRead(comp2 + ho, hp) && hp > 0 && hp <= 250) {
+                            return hp;
+                        }
+                    }
+                }
+            }
         }
+        return 100;
+    }
 
-        for (uintptr_t off = 0; off <= 0x78; off += 0x8) {
-            uintptr_t comp = SafeReadPtr(mainComp + off);
-            if (!comp) continue;
-            uint8_t b1 = 255, b2 = 255;
-            if (SafeRead(comp + 0x532, b1) && SafeRead(comp + 0x534, b2)) {
-                if ((b1 == 0 || b1 == 1) && (b2 == 0 || b2 == 1)) {
-                    g_SpottedCompCache[pawn] = comp;
-                    return comp;
+    int ReadEntityTeam(uintptr_t entity) {
+        uintptr_t rep = SafeReadPtr(entity + 0xA8);
+        if (!rep) rep = SafeReadPtr(entity + 0xC8);
+        if (!rep) return -1;
+
+        uint8_t teamByte = 0xFF;
+        if (SafeRead(rep + 0x19E, teamByte) && teamByte <= 10) {
+            return static_cast<int>(teamByte);
+        }
+        int teamInt = -1;
+        if (SafeRead(rep + 0x198, teamInt) && teamInt >= 0 && teamInt <= 10) {
+            return teamInt;
+        }
+        return -1;
+    }
+
+    std::string ReadEntityName(uintptr_t entity, int idx, bool isBot) {
+        uintptr_t rep = SafeReadPtr(entity + 0xA8);
+        if (!rep) rep = SafeReadPtr(entity + 0xC8);
+        if (rep) {
+            uintptr_t namePtr = SafeReadPtr(rep + 0x1C0);
+            if (!namePtr) namePtr = SafeReadPtr(rep + 0x1B8);
+            if (!namePtr) namePtr = SafeReadPtr(rep + 0x178);
+            if (namePtr) {
+                std::string s = SafeReadAsciiString(namePtr, 24);
+                if (s.size() >= 2) return s;
+            }
+        }
+        char buf[32];
+        snprintf(buf, sizeof(buf), isBot ? "Terrorist #%d" : "Operator #%d", idx + 1);
+        return std::string(buf);
+    }
+
+    bool CheckPawnVisible(uintptr_t entity, uintptr_t pawn) {
+        uintptr_t target = pawn ? pawn : entity;
+        if (!target) return true;
+
+        auto it = g_SpottedCompCache.find(target);
+        uintptr_t spotComp = (it != g_SpottedCompCache.end()) ? it->second : 0;
+
+        if (!spotComp) {
+            uintptr_t c1 = SafeReadPtr(target + Offsets::SpottedChain1);
+            uintptr_t c2 = c1 ? SafeReadPtr(c1 + Offsets::SpottedChain2) : 0;
+            if (c2) {
+                for (uintptr_t off = 0x0; off <= 0x120; off += 0x8) {
+                    uintptr_t cand = SafeReadPtr(c2 + off);
+                    uint8_t flag = 0;
+                    if (cand && SafeRead(cand + 0x532, flag) && (flag == 0 || flag == 1)) {
+                        spotComp = cand;
+                        g_SpottedCompCache[target] = spotComp;
+                        break;
+                    }
                 }
             }
         }
 
-        g_SpottedCompCache[pawn] = 0;
-        return 0;
-    }
-
-    bool CheckPawnVisible(uintptr_t pawn, uintptr_t entity) {
-        uintptr_t comp = ResolveSpottedComponent(pawn);
-        if (comp) {
-            uint8_t los = 255;
-            if (SafeRead(comp + 0x532, los) && (los == 0 || los == 1)) {
-                return los == 1;
-            }
-        }
-
-        if (Offsets::SpottedChain1 != 0 && Offsets::SpottedChain2 != 0) {
-            uintptr_t spPawn = pawn ? SafeReadPtr(pawn + Offsets::SpottedChain1) : 0;
-            uint8_t bPawn = 0;
-            if (spPawn && SafeRead(spPawn + Offsets::SpottedChain2, bPawn)) {
-                return bPawn == 1;
-            }
-
-            uintptr_t spEnt = entity ? SafeReadPtr(entity + Offsets::SpottedChain1) : 0;
-            uint8_t bEnt = 0;
-            if (spEnt && SafeRead(spEnt + Offsets::SpottedChain2, bEnt)) {
-                return bEnt == 1;
+        if (spotComp) {
+            uint8_t vis = 0;
+            if (SafeRead(spotComp + 0x532, vis) && (vis == 0 || vis == 1)) {
+                return vis == 1;
             }
         }
         return true;
     }
 
-    std::string MapOperatorName(uint8_t ctu, uint8_t op) {
-        uint16_t key = (static_cast<uint16_t>(ctu) << 8) | op;
-        switch (key) {
-            case 0x0101: return "SMOKE";
-            case 0x0102: return "MUTE";
-            case 0x0103: return "SLEDGE";
-            case 0x0104: return "THATCHER";
-            case 0x0201: return "CASTLE";
-            case 0x0202: return "ASH";
-            case 0x0203: return "PULSE";
-            case 0x0204: return "THERMITE";
-            case 0x0301: return "DOC";
-            case 0x0302: return "ROOK";
-            case 0x0303: return "TWITCH";
-            case 0x0304: return "MONTAGNE";
-            case 0x0401: return "GLAZ";
-            case 0x0402: return "FUZE";
-            case 0x0403: return "KAPKAN";
-            case 0x0404: return "TACHANKA";
-            case 0x0501: return "BLITZ";
-            case 0x0502: return "IQ";
-            case 0x0503: return "JAGER";
-            case 0x0504: return "BANDIT";
-            case 0x0601: return "BUCK";
-            case 0x0602: return "FROST";
-            case 0x0701: return "BLACKBEARD";
-            case 0x0702: return "VALKYRIE";
-            case 0x0801: return "CAPITAO";
-            case 0x0802: return "CAVEIRA";
-            case 0x0901: return "HIBANA";
-            case 0x0902: return "ECHO";
-            case 0x0A01: return "JACKAL";
-            case 0x0A02: return "MIRA";
-            case 0x0B01: return "YING";
-            case 0x0B02: return "LESION";
-            case 0x0C01: return "ZOFIA";
-            case 0x0C02: return "ELA";
-            case 0x0D01: return "DOKKAEBI";
-            case 0x0D02: return "VIGIL";
-            case 0x0E01: return "LION";
-            case 0x0E02: return "FINKA";
-            case 0x0F01: return "MAESTRO";
-            case 0x0F02: return "ALIBI";
-            case 0x1001: return "MAVERICK";
-            case 0x1002: return "CLASH";
-            case 0x1101: return "NOMAD";
-            case 0x1102: return "KAID";
-            case 0x1201: return "GRIDLOCK";
-            case 0x1202: return "MOZZIE";
-            case 0x1301: return "NOKK";
-            case 0x1302: return "WARDEN";
-            case 0x1401: return "AMARU";
-            case 0x1402: return "GOYO";
-            default: {
-                if (ctu > 0) {
-                    char buf[24];
-                    snprintf(buf, sizeof(buf), "OP %u-%u", ctu, op);
-                    return std::string(buf);
-                }
-                return "OPERATOR";
+    // Vind de echte grond/voeten-positie van zowel PvP-spelers als T-Hunt bots
+    Vec3 ResolveEntityGroundPos(uintptr_t entity, uintptr_t pawn) {
+        Vec3 bestPos{};
+        bool hasBest = false;
+
+        auto considerPos = [&](const Vec3& p) {
+            if (!IsValidPos(p)) return;
+            if (!hasBest) {
+                bestPos = p;
+                hasBest = true;
+                return;
             }
+            float horizDist = std::hypot(p.x - bestPos.x, p.y - bestPos.y);
+            // Kies de laagste Z-coördinaat (voeten/grond) wanneer beide bij dezelfde speler horen
+            if (horizDist < 1.8f && p.z < bestPos.z && (bestPos.z - p.z) < 1.5f) {
+                bestPos = p;
+            }
+        };
+
+        const uintptr_t bases[2] = { pawn, entity };
+        for (uintptr_t b : bases) {
+            if (!b) continue;
+
+            Vec3 pDirect{};
+            if (SafeRead(b + 0x50, pDirect)) considerPos(pDirect);
+
+            const uintptr_t compOffs[2] = { 0x18, 0x20 };
+            for (uintptr_t co : compOffs) {
+                uintptr_t comp = SafeReadPtr(b + co);
+                if (!comp) continue;
+                Vec3 pComp{};
+                if (SafeRead(comp + 0x50, pComp)) considerPos(pComp);
+            }
+        }
+
+        return bestPos;
+    }
+
+    // Probeert bot-posities uit een kandidaat-skeletonbuffer te lezen en valideert de anatomie tegen groundPos
+    bool TryExtractValidatedSkeleton(uintptr_t skelPtr, const Vec3& groundPos, GameEntityInfo& outInfo) {
+        if (!skelPtr) return false;
+
+        static uint8_t skelBuf[0x1100];
+        if (!SafeReadBytes(skelPtr, skelBuf, sizeof(skelBuf))) return false;
+
+        auto readBone = [&](size_t off, Vec3& out) -> bool {
+            if (off + sizeof(Vec3) > sizeof(skelBuf)) return false;
+            std::memcpy(&out, skelBuf + off, sizeof(Vec3));
+            return IsValidPos(out);
+        };
+
+        struct BoneLayout {
+            size_t head;
+            size_t neck;
+            size_t chest;
+            size_t spine;
+            size_t pelvis;
+            size_t feet;
+        };
+
+        // Ondersteunt zowel AI/T-Hunt skeleton layout als PvP speler-skeleton layouts
+        constexpr BoneLayout layouts[] = {
+            { 0xF40, 0xFC0, 0xF80, 0xF60, 0xFA0, 0xFD0 },
+            { 0x660, 0x6B0, 0x690, 0x680, 0x6D0, 0x700 },
+            { 0x660, 0x6B0, 0x690, 0x680, 0x6D0, 0x6C0 },
+            { 0x670, 0x680, 0x690, 0x6B0, 0x6D0, 0x700 },
+            { 0x6A0, 0x6B0, 0x6C0, 0x6D0, 0x6E0, 0x700 }
+        };
+
+        for (const auto& L : layouts) {
+            Vec3 bHead{}, bFeet{};
+            if (!readBone(L.head, bHead) || !readBone(L.feet, bFeet)) continue;
+
+            float heightZ = bHead.z - bFeet.z;
+            float horizSpan = std::hypot(bHead.x - bFeet.x, bHead.y - bFeet.y);
+
+            // Anatomische validatie: hoofd boven voeten (0.35m - 2.15m) en bij de speler in de buurt
+            if (heightZ < 0.35f || heightZ > 2.15f || horizSpan > 1.35f) continue;
+
+            if (IsValidPos(groundPos)) {
+                float distToRoot = std::hypot(bFeet.x - groundPos.x, bFeet.y - groundPos.y);
+                if (distToRoot > 1.35f || std::fabs(bFeet.z - groundPos.z) > 1.50f) continue;
+            }
+
+            Vec3 bNeck{}, bChest{}, bSpine{}, bPelvis{};
+            if (!readBone(L.neck, bNeck)     || bNeck.DistanceTo(bHead) > 0.65f)    bNeck   = Vec3::Lerp(bFeet, bHead, 0.86f);
+            if (!readBone(L.chest, bChest)   || bChest.DistanceTo(bHead) > 1.10f)   bChest  = Vec3::Lerp(bFeet, bHead, 0.72f);
+            if (!readBone(L.spine, bSpine)   || bSpine.DistanceTo(bFeet) > 1.35f)   bSpine  = Vec3::Lerp(bFeet, bHead, 0.56f);
+            if (!readBone(L.pelvis, bPelvis) || bPelvis.DistanceTo(bFeet) > 1.15f)  bPelvis = Vec3::Lerp(bFeet, bHead, 0.44f);
+
+            outInfo.headPos   = bHead;
+            outInfo.neckPos   = bNeck;
+            outInfo.chestPos  = bChest;
+            outInfo.pelvisPos = bPelvis;
+            outInfo.feetPos   = bFeet;
+
+            Vec3 lShoulder = bChest + Vec3{ -0.18f, 0.0f, -0.04f };
+            Vec3 rShoulder = bChest + Vec3{  0.18f, 0.0f, -0.04f };
+            Vec3 lHip      = bPelvis + Vec3{ -0.11f, 0.0f, 0.0f };
+            Vec3 rHip      = bPelvis + Vec3{  0.11f, 0.0f, 0.0f };
+            Vec3 lFoot     = bFeet + Vec3{ -0.11f, 0.0f, 0.0f };
+            Vec3 rFoot     = bFeet + Vec3{  0.11f, 0.0f, 0.0f };
+
+            outInfo.skeletonSegments = {
+                { bHead, bNeck },
+                { bNeck, bChest },
+                { bChest, bSpine },
+                { bSpine, bPelvis },
+                { bChest, lShoulder },
+                { bChest, rShoulder },
+                { bPelvis, lHip },
+                { bPelvis, rHip },
+                { lHip, lFoot },
+                { rHip, rFoot }
+            };
+            return true;
+        }
+        return false;
+    }
+
+    bool ResolveValidatedSkeleton(uintptr_t entity, uintptr_t pawn, const Vec3& groundPos, GameEntityInfo& outInfo) {
+        uintptr_t candidates[5]{};
+        int count = 0;
+
+        auto addCand = [&](uintptr_t ptr) {
+            if (!ptr) return;
+            for (int i = 0; i < count; ++i) {
+                if (candidates[i] == ptr) return;
+            }
+            if (count < 5) candidates[count++] = ptr;
+        };
+
+        if (pawn) {
+            uintptr_t mc = SafeReadPtr(pawn + 0xD8);
+            if (mc) {
+                addCand(SafeReadPtr(mc + 0xD0));
+                addCand(SafeReadPtr(mc + 0x108));
+            }
+            uintptr_t p20 = SafeReadPtr(pawn + 0x20);
+            if (p20) {
+                uintptr_t mc2 = SafeReadPtr(p20 + 0xD8);
+                if (mc2) addCand(SafeReadPtr(mc2 + 0xD0));
+                addCand(p20);
+            }
+        }
+        if (entity) {
+            addCand(SafeReadPtr(entity + 0x20));
+        }
+
+        for (int i = 0; i < count; ++i) {
+            if (TryExtractValidatedSkeleton(candidates[i], groundPos, outInfo)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void BuildFallbackBodyAnd3DBox(GameEntityInfo& info, const Vec3& rootPos) {
+        if (!info.hasRealSkeleton) {
+            info.feetPos   = rootPos;
+            info.pelvisPos = rootPos + Vec3{ 0.0f, 0.0f, 0.88f };
+            info.chestPos  = rootPos + Vec3{ 0.0f, 0.0f, 1.24f };
+            info.neckPos   = rootPos + Vec3{ 0.0f, 0.0f, 1.42f };
+            info.headPos   = rootPos + Vec3{ 0.0f, 0.0f, 1.56f };
+
+            Vec3 lShoulder = info.chestPos + Vec3{ -0.18f, 0.0f, -0.04f };
+            Vec3 rShoulder = info.chestPos + Vec3{  0.18f, 0.0f, -0.04f };
+            Vec3 lHip      = info.pelvisPos + Vec3{ -0.11f, 0.0f, 0.0f };
+            Vec3 rHip      = info.pelvisPos + Vec3{  0.11f, 0.0f, 0.0f };
+            Vec3 lFoot     = info.feetPos + Vec3{ -0.11f, 0.0f, 0.0f };
+            Vec3 rFoot     = info.feetPos + Vec3{  0.11f, 0.0f, 0.0f };
+
+            info.skeletonSegments = {
+                { info.headPos, info.neckPos },
+                { info.neckPos, info.chestPos },
+                { info.chestPos, info.pelvisPos },
+                { info.chestPos, lShoulder },
+                { info.chestPos, rShoulder },
+                { info.pelvisPos, lHip },
+                { info.pelvisPos, rHip },
+                { lHip, lFoot },
+                { rHip, rFoot }
+            };
+        }
+
+        info.headTopPos = info.headPos + Vec3{ 0.0f, 0.0f, 0.16f };
+
+        constexpr float halfW = 0.34f;
+        float zMin = info.feetPos.z;
+        float zMax = info.headTopPos.z;
+        float cx = info.pelvisPos.x;
+        float cy = info.pelvisPos.y;
+
+        info.box3DCorners[0] = { cx - halfW, cy - halfW, zMin };
+        info.box3DCorners[1] = { cx + halfW, cy - halfW, zMin };
+        info.box3DCorners[2] = { cx + halfW, cy + halfW, zMin };
+        info.box3DCorners[3] = { cx - halfW, cy + halfW, zMin };
+        info.box3DCorners[4] = { cx - halfW, cy - halfW, zMax };
+        info.box3DCorners[5] = { cx + halfW, cy - halfW, zMax };
+        info.box3DCorners[6] = { cx + halfW, cy + halfW, zMax };
+        info.box3DCorners[7] = { cx - halfW, cy + halfW, zMax };
+    }
+
+    // ---------- Combat (Aimbot / Triggerbot / Silent Aim) ----------
+    Vec3 SelectAimBone(const GameEntityInfo& ent, int boneMode) {
+        switch (boneMode) {
+            case 1: return ent.neckPos;
+            case 2: return ent.chestPos;
+            default: return ent.headPos;
         }
     }
 
-    // ---------- Combat (Aimbot / Recoil / Silent Aim / Triggerbot) ----------
-    void SendMouseMove(int dx, int dy) {
-        INPUT input{};
-        input.type = INPUT_MOUSE;
-        input.mi.dx = dx;
-        input.mi.dy = dy;
-        input.mi.dwFlags = MOUSEEVENTF_MOVE;
-        SendInput(1, &input, sizeof(INPUT));
+    void RunAimbot(const CameraViewData& cam, const std::vector<GameEntityInfo>& entities, float screenW, float screenH) {
+        if (!g_Settings.aimbot.enabled || !g_Settings.aimbot.aimKey.IsActive() || !cam.valid) {
+            g_AccumX = 0.0;
+            g_AccumY = 0.0;
+            return;
+        }
+
+        Vec2 center{ screenW * 0.5f, screenH * 0.5f };
+        float fovRadiusPx = (g_Settings.aimbot.fov / 90.0f) * (screenH * 0.5f);
+
+        float bestScore = 1e9f;
+        Vec2 bestScreen{};
+        bool foundTarget = false;
+
+        for (const auto& ent : entities) {
+            if (ent.health <= 0) continue;
+            if (g_Settings.aimbot.teamSelection == 0 && ent.isFriendly) continue;
+            if (g_Settings.aimbot.teamSelection == 1 && !ent.isFriendly) continue;
+            if (g_Settings.aimbot.visibilityCheck && !ent.isVisible) continue;
+
+            float dist3D = cam.translation.DistanceTo(ent.headPos);
+            if (dist3D > g_Settings.aimbot.maxTargetDistance) continue;
+
+            Vec3 aimWorld = SelectAimBone(ent, g_Settings.aimbot.aimBone);
+            Vec2 sp{};
+            if (!EspRenderer::WorldToScreen(aimWorld, cam, screenW, screenH, sp)) continue;
+
+            float crossDist = std::hypot(sp.x - center.x, sp.y - center.y);
+            if (crossDist > fovRadiusPx) continue;
+
+            float score = crossDist;
+            if (g_Settings.aimbot.targetPriority == 1) score = dist3D;
+            else if (g_Settings.aimbot.targetPriority == 2) score = static_cast<float>(ent.health);
+
+            if (score < bestScore) {
+                bestScore = score;
+                bestScreen = sp;
+                foundTarget = true;
+            }
+        }
+
+        if (!foundTarget) {
+            g_AccumX = 0.0;
+            g_AccumY = 0.0;
+            return;
+        }
+
+        float smooth = std::max(1.0f, g_Settings.aimbot.smoothness);
+        double dx = ((bestScreen.x - center.x) / smooth) * g_Settings.aimbot.horizontalSensitivity;
+        double dy = ((bestScreen.y - center.y) / smooth) * g_Settings.aimbot.verticalSensitivity;
+
+        if (g_Settings.aimbot.recoilCompensation) {
+            dy += static_cast<double>(g_Settings.aimbot.recoilStrengthY) * 0.45;
+            dx += static_cast<double>(g_Settings.aimbot.recoilStrengthX) * 0.25;
+        }
+
+        g_AccumX += dx;
+        g_AccumY += dy;
+
+        LONG moveX = static_cast<LONG>(g_AccumX);
+        LONG moveY = static_cast<LONG>(g_AccumY);
+        g_AccumX -= static_cast<double>(moveX);
+        g_AccumY -= static_cast<double>(moveY);
+
+        if (moveX != 0 || moveY != 0) {
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dx = moveX;
+            in.mi.dy = moveY;
+            in.mi.dwFlags = MOUSEEVENTF_MOVE;
+            SendInput(1, &in, sizeof(INPUT));
+        }
     }
 
-    void SendMouseClick() {
+    void RunTriggerbot(const CameraViewData& cam, const std::vector<GameEntityInfo>& entities, float screenW, float screenH) {
+        if (!g_Settings.triggerbot.enabled || !g_Settings.triggerbot.activationKey.IsActive() || !cam.valid) {
+            g_LastTriggerTarget = 0;
+            return;
+        }
+
+        Vec2 center{ screenW * 0.5f, screenH * 0.5f };
+        uintptr_t hitEntity = 0;
+
+        for (const auto& ent : entities) {
+            if (ent.health <= 0) continue;
+            if (g_Settings.triggerbot.teamFilter == 0 && ent.isFriendly) continue;
+            if (g_Settings.triggerbot.teamFilter == 1 && !ent.isFriendly) continue;
+            if (g_Settings.triggerbot.visibilityFilter && !ent.isVisible) continue;
+
+            float dist3D = cam.translation.DistanceTo(ent.headPos);
+            if (dist3D > g_Settings.triggerbot.maxDistance) continue;
+
+            Vec2 top2D{}, bot2D{};
+            if (!EspRenderer::WorldToScreen(ent.headTopPos, cam, screenW, screenH, top2D) ||
+                !EspRenderer::WorldToScreen(ent.feetPos, cam, screenW, screenH, bot2D)) {
+                continue;
+            }
+
+            float boxH = std::max(6.0f, bot2D.y - top2D.y);
+            float halfW = boxH * 0.24f;
+            float cx = (top2D.x + bot2D.x) * 0.5f;
+
+            if (center.x >= cx - halfW && center.x <= cx + halfW &&
+                center.y >= top2D.y && center.y <= bot2D.y) {
+                hitEntity = ent.entityAddress;
+                break;
+            }
+        }
+
+        if (!hitEntity) {
+            g_LastTriggerTarget = 0;
+            return;
+        }
+
+        ULONGLONG now = GetTickCount64();
+        if (hitEntity != g_LastTriggerTarget) {
+            g_LastTriggerTarget = hitEntity;
+            g_TargetAcquiredMs = now;
+            return;
+        }
+
+        if (now - g_TargetAcquiredMs < static_cast<ULONGLONG>(g_Settings.triggerbot.reactionDelayMs)) {
+            return;
+        }
+
+        if (now - g_LastTriggerShotMs < 95) return;
+        g_LastTriggerShotMs = now;
+
         INPUT inputs[2]{};
         inputs[0].type = INPUT_MOUSE;
         inputs[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
@@ -496,762 +818,344 @@ namespace {
         SendInput(2, inputs, sizeof(INPUT));
     }
 
-    void MoveMouseSubpixel(double dx, double dy) {
-        g_AccumX += dx;
-        g_AccumY += dy;
-        int moveX = static_cast<int>(std::trunc(g_AccumX));
-        int moveY = static_cast<int>(std::trunc(g_AccumY));
-        if (moveX != 0 || moveY != 0) {
-            g_AccumX -= moveX;
-            g_AccumY -= moveY;
-            SendMouseMove(moveX, moveY);
-        }
-    }
+    void RunSilentAimAndAntiAim(const CameraViewData& cam, const std::vector<GameEntityInfo>& entities, float screenW, float screenH) {
+        if (!g_CachedLocalPawn || Offsets::ViewAngles == 0) return;
 
-    bool PassesTeamFilter(const GameEntityInfo& ent, int filterIdx) {
-        // 0=Enemies Only, 1=Friendlies Only, 2=All Players
-        if (filterIdx == 1) return ent.isFriendly;
-        if (filterIdx == 2) return true;
-        return !ent.isFriendly;
-    }
-
-    Vec3 GetBoneWorldPos(const GameEntityInfo& ent, int boneIdx) {
-        switch (boneIdx) {
-            case 1:  return ent.neckPos;
-            case 2:  return ent.chestPos;
-            default: return ent.headPos;
-        }
-    }
-
-    void UpdateCombat(const CameraViewData& cam, const std::vector<GameEntityInfo>& entities, float screenW, float screenH) {
-        if (!cam.valid || screenW <= 1.0f || screenH <= 1.0f) return;
-
-        const Vec2 center{ screenW * 0.5f, screenH * 0.5f };
-
-        // 1. Recoil Control
-        if (g_Settings.aimbot.recoilCompensation && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
-            double rx = g_Settings.aimbot.recoilStrengthX * 0.15;
-            double ry = g_Settings.aimbot.recoilStrengthY * 0.25;
-            MoveMouseSubpixel(rx, ry);
-        }
-
-        // Helper om beste target op scherm te kiezen
-        auto findBestTarget = [&](float fovDeg, float maxDist, int teamFilter, bool visOnly, int priority, int boneIdx, Vec2& outAimPt) -> const GameEntityInfo* {
-            const GameEntityInfo* best = nullptr;
-            float bestScore = 1e9f;
-            float fovRadiusPx = (fovDeg / 90.0f) * (screenH * 0.5f);
-
-            for (const auto& ent : entities) {
-                if (ent.health <= 0) continue;
-                if (!PassesTeamFilter(ent, teamFilter)) continue;
-                if (visOnly && !ent.isVisible) continue;
-
-                float dist = cam.translation.DistanceTo(ent.feetPos);
-                if (dist < 0.25f || dist > maxDist) continue;
-
-                Vec3 boneWorld = GetBoneWorldPos(ent, boneIdx);
-                Vec2 aimPt{};
-                if (!EspRenderer::WorldToScreen(boneWorld, cam, screenW, screenH, aimPt)) continue;
-
-                float dx = aimPt.x - center.x;
-                float dy = aimPt.y - center.y;
-                float crosshairDist = std::sqrt(dx * dx + dy * dy);
-                if (crosshairDist > fovRadiusPx) continue;
-
-                float score = crosshairDist;
-                if (priority == 1) score = dist;
-                else if (priority == 2) score = static_cast<float>(ent.health);
-
-                if (score < bestScore) {
-                    bestScore = score;
-                    best = &ent;
-                    outAimPt = aimPt;
-                }
-            }
-            return best;
-        };
-
-        // 2. Aimbot
-        if (g_Settings.aimbot.enabled && g_Settings.aimbot.aimKey.IsActive()) {
-            Vec2 aimPt{};
-            const GameEntityInfo* target = findBestTarget(
-                g_Settings.aimbot.fov,
-                g_Settings.aimbot.maxTargetDistance,
-                g_Settings.aimbot.teamSelection,
-                g_Settings.aimbot.visibilityCheck,
-                g_Settings.aimbot.targetPriority,
-                g_Settings.aimbot.aimBone,
-                aimPt
-            );
-
-            if (target) {
-                double smooth = std::max(1.0, static_cast<double>(g_Settings.aimbot.smoothness));
-                double moveX = ((aimPt.x - center.x) / smooth) * g_Settings.aimbot.horizontalSensitivity;
-                double moveY = ((aimPt.y - center.y) / smooth) * g_Settings.aimbot.verticalSensitivity;
-                MoveMouseSubpixel(moveX, moveY);
-            }
-        }
-
-        // 3. Silent Aim & Spinbot
         if (g_Settings.silentAim.spinbotEnabled) {
-            g_SpinYaw += g_Settings.silentAim.spinSpeed * (1.0f / 144.0f);
+            float dt = 1.0f / std::max(30.0f, 144.0f);
+            g_SpinYaw += g_Settings.silentAim.spinSpeed * dt;
             if (g_SpinYaw > 180.0f) g_SpinYaw -= 360.0f;
-            float appliedYaw = g_Settings.silentAim.jitterYaw
-                ? (g_SpinYaw + ((std::rand() % 2 == 0) ? 45.0f : -45.0f))
-                : g_SpinYaw;
-            if (Offsets::ViewAngles != 0) {
-                // Schrijf command-angles alleen als lokale build-offset is ingevuld
-                (void)appliedYaw;
+            float yaw = g_SpinYaw;
+            if (g_Settings.silentAim.jitterYaw) {
+                yaw += ((GetTickCount64() / 30) % 2 == 0) ? 45.0f : -45.0f;
+            }
+            SafeWrite(g_CachedLocalPawn + Offsets::ViewAngles, g_Settings.silentAim.pitchAngle);
+            SafeWrite(g_CachedLocalPawn + Offsets::ViewAngles + 4, yaw);
+        }
+
+        if (!g_Settings.silentAim.enabled || !g_Settings.silentAim.activationKey.IsActive() || !cam.valid) return;
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0 && !g_Settings.silentAim.autoFire) return;
+
+        Vec2 center{ screenW * 0.5f, screenH * 0.5f };
+        float fovRadiusPx = (g_Settings.silentAim.fov / 90.0f) * (screenH * 0.5f);
+
+        float bestDist = 1e9f;
+        Vec3 bestPos{};
+        bool found = false;
+
+        for (const auto& ent : entities) {
+            if (ent.health <= 0) continue;
+            if (g_Settings.silentAim.teamFilter == 0 && ent.isFriendly) continue;
+            if (g_Settings.silentAim.teamFilter == 1 && !ent.isFriendly) continue;
+            if (g_Settings.silentAim.visibilityFilter && !ent.isVisible) continue;
+            if (cam.translation.DistanceTo(ent.headPos) > g_Settings.silentAim.maxDistance) continue;
+
+            Vec3 target = SelectAimBone(ent, g_Settings.silentAim.boneSelection);
+            Vec2 sp{};
+            if (!EspRenderer::WorldToScreen(target, cam, screenW, screenH, sp)) continue;
+
+            float d = std::hypot(sp.x - center.x, sp.y - center.y);
+            if (d <= fovRadiusPx && d < bestDist) {
+                bestDist = d;
+                bestPos = target;
+                found = true;
             }
         }
 
-        if (g_Settings.silentAim.enabled && g_Settings.silentAim.activationKey.IsActive()) {
-            Vec2 aimPt{};
-            const GameEntityInfo* target = findBestTarget(
-                g_Settings.silentAim.fov,
-                g_Settings.silentAim.maxDistance,
-                g_Settings.silentAim.teamFilter,
-                g_Settings.silentAim.visibilityFilter,
-                g_Settings.silentAim.targetPriority,
-                g_Settings.silentAim.boneSelection,
-                aimPt
-            );
-
-            if (target) {
-                int dx = static_cast<int>(std::lround(aimPt.x - center.x));
-                int dy = static_cast<int>(std::lround(aimPt.y - center.y));
-                if (std::abs(dx) > 1 || std::abs(dy) > 1) {
-                    SendMouseMove(dx, dy);
-                    if (g_Settings.silentAim.autoFire) {
-                        SendMouseClick();
-                    }
-                    SendMouseMove(-dx, -dy);
-                }
+        if (found) {
+            Vec3 delta = bestPos - cam.translation;
+            float horiz = std::hypot(delta.x, delta.y);
+            if (horiz > 0.001f) {
+                constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+                float pitch = std::atan2(delta.z, horiz) * kRadToDeg;
+                float yaw = std::atan2(delta.y, delta.x) * kRadToDeg;
+                SafeWrite(g_CachedLocalPawn + Offsets::ViewAngles, pitch);
+                SafeWrite(g_CachedLocalPawn + Offsets::ViewAngles + 4, yaw);
             }
-        }
-
-        // 4. Triggerbot
-        if (g_Settings.triggerbot.enabled && g_Settings.triggerbot.activationKey.IsActive()) {
-            const GameEntityInfo* crosshairTarget = nullptr;
-            for (const auto& ent : entities) {
-                if (ent.health <= 0) continue;
-                if (!PassesTeamFilter(ent, g_Settings.triggerbot.teamFilter)) continue;
-                if (g_Settings.triggerbot.visibilityFilter && !ent.isVisible) continue;
-
-                float dist = cam.translation.DistanceTo(ent.feetPos);
-                if (dist < 0.25f || dist > g_Settings.triggerbot.maxDistance) continue;
-
-                Vec2 sHead{}, sFeet{};
-                if (!EspRenderer::WorldToScreen(ent.headTopPos, cam, screenW, screenH, sHead)) continue;
-                if (!EspRenderer::WorldToScreen(ent.feetPos, cam, screenW, screenH, sFeet)) continue;
-
-                float top = sHead.y - 6.0f;
-                float bottom = sFeet.y + 4.0f;
-                float height = std::max(12.0f, bottom - top);
-                float halfW = height * 0.28f;
-                float midX = (sHead.x + sFeet.x) * 0.5f;
-
-                if (center.x >= midX - halfW && center.x <= midX + halfW &&
-                    center.y >= top && center.y <= bottom) {
-                    crosshairTarget = &ent;
-                    break;
-                }
-            }
-
-            ULONGLONG now = GetTickCount64();
-            if (!crosshairTarget) {
-                g_LastTriggerTarget = 0;
-            } else if (g_LastTriggerTarget != crosshairTarget->pawnAddress) {
-                g_LastTriggerTarget = crosshairTarget->pawnAddress;
-                g_TargetAcquiredMs = now;
-            } else {
-                int jitter = g_Settings.triggerbot.randomDelayMs > 0 ? (std::rand() % (g_Settings.triggerbot.randomDelayMs + 1)) : 0;
-                int totalDelay = g_Settings.triggerbot.reactionDelayMs + jitter;
-                if (static_cast<int>(now - g_TargetAcquiredMs) >= totalDelay) {
-                    int cooldown = (g_Settings.triggerbot.triggerMode == 1) ? 110 : (g_Settings.triggerbot.triggerMode == 2 ? 75 : 240);
-                    if (static_cast<int>(now - g_LastTriggerShotMs) >= cooldown) {
-                        g_LastTriggerShotMs = now;
-                        SendMouseClick();
-                    }
-                }
-            }
-        } else {
-            g_LastTriggerTarget = 0;
         }
     }
-}
+} // namespace
 
 void Initialize() {
     if (!g_SignaturesScanned) {
-        Offsets::ScanAllSignatures();
         g_SignaturesScanned = true;
+        Offsets::ScanAllSignatures(false);
     }
 }
 
 void Tick(float screenW, float screenH) {
-    if (!g_SignaturesScanned) {
-        Initialize();
-    }
-
+    Initialize();
+    RefreshLocalPlayer();
     UpdateGlow();
     UpdateFov();
 
     CameraViewData cam = ReadLiveRenderCamera(screenW, screenH);
-    if (cam.valid) {
-        auto entities = GetEntities();
-        UpdateCombat(cam, entities, screenW, screenH);
-    }
+    auto entities = GetEntities();
+    RunAimbot(cam, entities, screenW, screenH);
+    RunTriggerbot(cam, entities, screenW, screenH);
+    RunSilentAimAndAntiAim(cam, entities, screenW, screenH);
 }
 
 CameraViewData ReadLiveRenderCamera(float screenW, float screenH) {
-    CameraViewData cam{};
-    float aspectRatio = (screenH > 1.0f) ? (screenW / screenH) : 1.7778f;
+    CameraViewData out{};
+    float aspect = (screenH > 1.0f) ? (screenW / screenH) : 1.7778f;
 
-    auto tryReadCandidate = [&](uintptr_t obj, uintptr_t off, const char* label, bool isMgr) -> bool {
+    auto validateCandidate = [&](uintptr_t obj, uintptr_t off, bool isMgr, const std::string& label) -> bool {
         if (!obj) return false;
         Vec3 r{}, u{}, f{}, t{};
-        if (!SafeRead(obj + off + 0x00, r)) return false;
-        if (!SafeRead(obj + off + 0x10, u)) return false;
-        if (!SafeRead(obj + off + 0x20, f)) return false;
-        if (!SafeRead(obj + off + 0x30, t)) return false;
+        if (!SafeRead(obj + off + 0x00, r) ||
+            !SafeRead(obj + off + 0x10, u) ||
+            !SafeRead(obj + off + 0x20, f) ||
+            !SafeRead(obj + off + 0x30, t)) {
+            return false;
+        }
         if (!IsOrthonormalCamera(r, u, f, t)) return false;
 
+        out.valid = true;
+        out.invertForward = true;
+        out.right = r;
+        out.up = u;
+        out.forward = f;
+        out.translation = t;
+
         float fx = 0.0f, fy = 0.0f;
-        bool liveFov = false;
-        if (isMgr) {
-            float rx = 0.0f, ry = 0.0f;
-            if (SafeRead(obj + Offsets::CamFovX, rx) && SafeRead(obj + Offsets::CamFovY, ry)) {
-                liveFov = TryInterpretFovPair(rx, ry, aspectRatio, fx, fy);
-            }
+        bool hasLiveFov = false;
+
+        // 1. Lees eerst de live FOV uit dit camera-object
+        float rx = 0.0f, ry = 0.0f;
+        if (SafeRead(obj + off + Offsets::CamFovXOffset, rx) &&
+            SafeRead(obj + off + Offsets::CamFovYOffset, ry) &&
+            TryInterpretFovPair(rx, ry, fx, fy)) {
+            hasLiveFov = true;
         }
-        if (!liveFov) {
-            auto fb = GetStableFovTangents(aspectRatio);
-            fx = fb.first;
-            fy = fb.second;
+
+        // 2. Als we via Profile-fallback keken, haal alsnog de live FOV op uit CameraManager
+        if (!hasLiveFov && !isMgr) {
+            hasLiveFov = ReadCameraManagerFov(fx, fy);
+        }
+
+        if (hasLiveFov) {
+            out.fovX = fx;
+            out.fovY = fy;
+        } else {
+            auto tangents = GetStableFovTangents(aspect);
+            out.fovX = tangents.first;
+            out.fovY = tangents.second;
         }
 
         g_CachedCamObj = obj;
         g_CachedCamOff = off;
         g_CachedCamIsManager = isMgr;
-
-        char buf[128];
-        snprintf(buf, sizeof(buf), "Cam: %s+0x%llX | FOV[%s]: (%.3f, %.3f)",
-                 label, static_cast<unsigned long long>(off), liveFov ? "LIVE" : "FB", fx, fy);
-        g_CachedCamLabel = buf;
-
-        cam.right = r;
-        cam.up = u;
-        cam.forward = f;
-        cam.translation = t;
-        cam.fovX = fx;
-        cam.fovY = fy;
-        cam.invertForward = r.Cross(u).Dot(f) > 0.0f;
-        cam.valid = true;
-
+        g_CachedCamLabel = label + (hasLiveFov ? " | FOV[Live]" : " | FOV[FB]");
         g_Diag.cameraValid = true;
         g_Diag.cameraSource = g_CachedCamLabel;
         return true;
     };
 
-    // 1. Probeer gecachte camera eerst (0 extra scans per frame)
-    if (g_CachedCamObj != 0) {
-        if (tryReadCandidate(g_CachedCamObj, g_CachedCamOff, g_CachedCamIsManager ? "CamMgr" : "Cam", g_CachedCamIsManager)) {
-            return cam;
-        }
-        g_CachedCamObj = 0;
-        g_CachedCamIsManager = false;
+    if (g_CachedCamObj != 0 && validateCandidate(g_CachedCamObj, g_CachedCamOff, g_CachedCamIsManager, g_CachedCamLabel.substr(0, g_CachedCamLabel.find(" |")))) {
+        return out;
     }
 
     ULONGLONG now = GetTickCount64();
-    if (now - g_LastCamScanMs < 150) {
+    if (now - g_LastCamScanMs < 150 && g_CachedCamObj == 0) {
         g_Diag.cameraValid = false;
-        g_Diag.cameraSource = g_CachedCamLabel;
-        return cam;
+        g_Diag.cameraSource = "Zoeken naar camera...";
+        return out;
     }
     g_LastCamScanMs = now;
+    g_CachedCamObj = 0;
 
-    const uintptr_t knownCamOffsets[] = { 0x1C0, 0x1D0, 0x200, 0x7C0, 0xD0, 0x1A0, 0x210, 0x140, 0x180 };
-
-    // 2. Scan CameraManager chains (AOB-matched + fallback)
-    const uintptr_t camRvas[] = { Offsets::CameraManager, 0x5212488, 0x51B8960 };
-    for (uintptr_t rva : camRvas) {
+    // 1. Directe RenderCamera uit CameraManager (0x51B8960 -> 0x40 -> 0x0)
+    const uintptr_t cmRvas[2] = { Offsets::CameraManager, 0x51B8960 };
+    for (uintptr_t rva : cmRvas) {
         uintptr_t cm = Root(rva);
         if (!cm) continue;
-
         uintptr_t p1 = SafeReadPtr(cm + 0x40);
         uintptr_t p2 = p1 ? SafeReadPtr(p1 + 0x0) : 0;
         if (p2) {
-            for (uintptr_t off : knownCamOffsets) {
-                if (tryReadCandidate(p2, off, "CamMgr->0x40->0x0", true)) return cam;
-            }
-        }
-
-        uintptr_t p0 = SafeReadPtr(cm + 0x0);
-        uintptr_t p0_40 = p0 ? SafeReadPtr(p0 + 0x40) : 0;
-        uintptr_t p0_40_0 = p0_40 ? SafeReadPtr(p0_40 + 0x0) : 0;
-        if (p0_40_0) {
-            for (uintptr_t off : knownCamOffsets) {
-                if (tryReadCandidate(p0_40_0, off, "CamMgr->0x0->0x40->0x0", true)) return cam;
-            }
-        }
-
-        if (p1) {
-            for (uintptr_t off : knownCamOffsets) {
-                if (tryReadCandidate(p1, off, "CamMgr->0x40", false)) return cam;
+            const uintptr_t offs[4] = { Offsets::CamRight, 0x1C0, 0x7C0, 0xD0 };
+            for (uintptr_t off : offs) {
+                if (validateCandidate(p2, off, true, "CamMgr->0x40->0x0")) return out;
             }
         }
     }
 
-    // 3. Fallback: GameProfile -> 0x78 -> 0x0 -> 0x130
-    uintptr_t gp = Root(Offsets::GameProfile);
-    if (!gp) gp = Root(0x51B87B0);
-    if (gp) {
+    // 2. Fallback via GameProfile (0x51B87B0 -> 0x78 -> 0x0 -> 0x130)
+    const uintptr_t profRvas[2] = { Offsets::GameProfile, 0x51B87B0 };
+    for (uintptr_t rva : profRvas) {
+        uintptr_t gp = Root(rva);
+        if (!gp) continue;
         uintptr_t p1 = SafeReadPtr(gp + 0x78);
         uintptr_t p2 = p1 ? SafeReadPtr(p1 + 0x0) : 0;
-        uintptr_t p3 = p2 ? SafeReadPtr(p2 + 0x130) : 0;
-        if (p3) {
-            for (uintptr_t off : knownCamOffsets) {
-                if (tryReadCandidate(p3, off, "Profile->0x130", false)) return cam;
+        uintptr_t camObj = p2 ? SafeReadPtr(p2 + 0x130) : 0;
+        if (camObj) {
+            const uintptr_t offs[3] = { 0xD0, 0x1C0, 0x420 };
+            for (uintptr_t off : offs) {
+                if (validateCandidate(camObj, off, false, "Profile->0x130")) return out;
             }
         }
     }
 
-    g_CachedCamLabel = "Cam: Geen actieve match-camera";
     g_Diag.cameraValid = false;
-    g_Diag.cameraSource = g_CachedCamLabel;
-    return cam;
+    g_Diag.cameraSource = "Wachten op match-camera...";
+    return out;
 }
 
 std::vector<GameEntityInfo> GetEntities() {
-    std::vector<GameEntityInfo> list;
-    RefreshLocalPlayer();
-
-    int localTeam = -1;
-    if (g_CachedLocalEnt != 0) {
-        uintptr_t localRep = SafeReadPtr(g_CachedLocalEnt + 0xA8);
-        if (localRep) {
-            SafeRead(localRep + 0x19E, localTeam);
-        }
-    }
+    std::vector<GameEntityInfo> result;
 
     uintptr_t gameMgr = Root(Offsets::GameManager);
-    if (!gameMgr) gameMgr = Root(0x5225280);
     if (!gameMgr) gameMgr = Root(0x51CB748);
     if (!gameMgr) {
         g_Diag.entityCount = 0;
         g_Diag.skeletonCount = 0;
-        return list;
-    }
-
-    struct ListCandidate { uintptr_t listPtr; uint32_t count; };
-    std::vector<ListCandidate> pools;
-    std::unordered_set<uintptr_t> seenLists;
-
-    auto tryAddList = [&](uintptr_t listOff, uintptr_t countOff) {
-        uintptr_t lPtr = SafeReadPtr(gameMgr + listOff);
-        uint32_t rawCnt = 0;
-        if (lPtr && SafeRead(gameMgr + countOff, rawCnt)) {
-            uint32_t cnt = rawCnt & 0x3FF;
-            if (cnt >= 1 && cnt <= 128 && seenLists.insert(lPtr).second) {
-                pools.push_back({ lPtr, cnt });
-            }
-        }
-    };
-
-    tryAddList(Offsets::EntityList, Offsets::EntityCount);
-    if (Offsets::EntityList != 0x1C8) tryAddList(0x1C8, 0x1D0);
-    tryAddList(0xB8, 0xC0);
-
-    std::unordered_set<uintptr_t> seenPawns;
-    int realSkeletons = 0;
-    uint8_t skelBuf[0x1100]{};
-
-    for (const auto& pool : pools) {
-        for (uint32_t i = 0; i < pool.count; ++i) {
-            uintptr_t e = SafeReadPtr(pool.listPtr + i * sizeof(uintptr_t));
-            if (!e || e == g_CachedLocalEnt || e == g_CachedLocalPawn) continue;
-
-            uintptr_t p1 = ResolvePawnFromEntity(e);
-            uintptr_t obj = Offsets::EntityObject ? SafeReadPtr(e + Offsets::EntityObject) : 0;
-            uintptr_t pawn = p1 ? p1 : (obj ? obj : e);
-            bool isBot = (p1 == 0 && obj == 0);
-
-            if (!pawn || pawn == g_CachedLocalEnt || pawn == g_CachedLocalPawn) continue;
-            if (!seenPawns.insert(pawn).second) continue;
-
-            uintptr_t skel = ResolveSkeleton(pawn, e);
-
-            Vec3 posHint{};
-            bool hasPos = false;
-            if (SafeRead(pawn + 0x50, posHint) && IsValidPos(posHint)) {
-                hasPos = true;
-            } else if (skel && SafeRead(skel + 0xFD0, posHint) && IsValidPos(posHint)) {
-                hasPos = true;
-            }
-            if (!hasPos) continue;
-
-            int hp = 100;
-            uintptr_t healthComp = SafeReadPtr(pawn + 0x28);
-            int rawHp = 0;
-            if (healthComp && SafeRead(healthComp + 0x148, rawHp)) {
-                if (rawHp <= 0 || rawHp > 250) continue;
-                hp = rawHp;
-            }
-
-            int teamId = -1;
-            char fallbackName[32];
-            snprintf(fallbackName, sizeof(fallbackName), isBot ? "Terrorist #%u" : "Player #%u", i + 1);
-            std::string playerName = fallbackName;
-            std::string operatorName = isBot ? "AI" : "OP";
-
-            uintptr_t rep = SafeReadPtr(e + 0xA8);
-            if (rep) {
-                SafeRead(rep + 0x19E, teamId);
-                uintptr_t namePtr = SafeReadPtr(rep + 0x1C8);
-                if (namePtr) {
-                    std::string parsed = SafeReadAsciiString(namePtr, 32);
-                    if (!parsed.empty()) playerName = parsed;
-                }
-                uint8_t ctu = 0, opIdx = 0;
-                SafeRead(rep + 0x1A6, ctu);
-                SafeRead(rep + 0x1A7, opIdx);
-                if (ctu > 0) operatorName = MapOperatorName(ctu, opIdx);
-            }
-
-            bool isEnemy = isBot || localTeam == -1 || teamId == -1 || teamId != localTeam;
-            bool visible = !g_Settings.wallCheck.enabled || CheckPawnVisible(pawn, e);
-
-            Vec3 feet = posHint;
-            Vec3 head = feet + Vec3{ 0.0f, 0.0f, 1.48f };
-            Vec3 neck = feet + Vec3{ 0.0f, 0.0f, 1.38f };
-            Vec3 chest = feet + Vec3{ 0.0f, 0.0f, 1.12f };
-            Vec3 spine = feet + Vec3{ 0.0f, 0.0f, 1.04f };
-            Vec3 pelvis = feet + Vec3{ 0.0f, 0.0f, 0.90f };
-
-            Vec3 weaponGrip{};
-            bool hasWeaponGrip = false;
-            Vec3 eyeFront{};
-            bool hasEyeFront = false;
-            bool hasRealSkel = false;
-
-            if (skel && SafeReadBytes(skel, skelBuf, sizeof(skelBuf))) {
-                auto readBone = [&](size_t boneOff, Vec3& outV) -> bool {
-                    if (boneOff + sizeof(Vec3) > sizeof(skelBuf)) return false;
-                    Vec3 v{};
-                    std::memcpy(&v, skelBuf + boneOff, sizeof(Vec3));
-                    if (IsValidPos(v) && (v - feet).LengthSq() <= 6.25f) {
-                        outV = v;
-                        return true;
-                    }
-                    return false;
-                };
-
-                Vec3 bFeet{};
-                if (readBone(0xFD0, bFeet) || readBone(0x6C0, bFeet) || readBone(0x700, bFeet)) {
-                    feet = bFeet;
-                }
-
-                Vec3 bHead{};
-                if (readBone(0xF40, bHead) || readBone(0x660, bHead) || readBone(0x6A0, bHead)) {
-                    head = bHead;
-                    Vec3 bPelvis{};
-                    if ((readBone(0xFA0, bPelvis) || readBone(0x6D0, bPelvis)) &&
-                        head.DistanceTo(bPelvis) >= 0.20f && head.DistanceTo(bPelvis) <= 1.35f) {
-                        pelvis = bPelvis;
-                    } else {
-                        pelvis = Vec3::Lerp(head, feet, 0.42f);
-                    }
-
-                    if (!readBone(0xFC0, neck) && !readBone(0x6B0, neck)) neck = Vec3::Lerp(head, pelvis, 0.16f);
-                    if (!readBone(0xF80, chest)) chest = Vec3::Lerp(head, pelvis, 0.55f);
-                    if (!readBone(0xF60, spine)) spine = Vec3::Lerp(chest, pelvis, 0.50f);
-                    hasEyeFront = readBone(0x670, eyeFront);
-                    hasWeaponGrip = readBone(0x6A0, weaponGrip);
-
-                    hasRealSkel = true;
-                    realSkeletons++;
-                }
-            }
-
-            // Reconstrueer volledige anatomische 16-lijn skeleton (identiek aan GameEngine.cs)
-            Vec3 bodyForward{ 0.0f, 0.0f, 0.0f };
-            bool hasValidWeaponHold = false;
-            if (hasWeaponGrip) {
-                float gripDist = weaponGrip.DistanceTo(chest);
-                if (gripDist >= 0.08f && gripDist <= 0.85f) hasValidWeaponHold = true;
-                Vec3 fwdHoriz{ weaponGrip.x - chest.x, weaponGrip.y - chest.y, 0.0f };
-                if (fwdHoriz.LengthSq() > 0.002f) bodyForward = fwdHoriz.Normalized();
-            }
-            if (bodyForward.LengthSq() == 0.0f && hasEyeFront) {
-                Vec3 eyeHoriz{ eyeFront.x - head.x, eyeFront.y - head.y, 0.0f };
-                if (eyeHoriz.LengthSq() > 0.001f) bodyForward = eyeHoriz.Normalized();
-            }
-
-            Vec3 bodyRight{};
-            if (bodyForward.LengthSq() > 0.0f) {
-                bodyRight = { -bodyForward.y, bodyForward.x, 0.0f };
-            } else {
-                bodyRight = { 1.0f, 0.0f, 0.0f };
-                bodyForward = { 0.0f, -1.0f, 0.0f };
-            }
-
-            float standHeight = head.z - feet.z;
-            float pelvisHeight = pelvis.z - feet.z;
-            float heightRatio = std::clamp(standHeight / 1.52f, 0.45f, 1.15f);
-
-            Vec3 lSh = chest - bodyRight * 0.18f;
-            Vec3 rSh = chest + bodyRight * 0.18f;
-            Vec3 lHa{}, rHa{}, lEl{}, rEl{};
-
-            if (hasValidWeaponHold) {
-                lHa = weaponGrip + bodyForward * 0.09f;
-                rHa = weaponGrip - bodyForward * 0.06f;
-                lEl = Vec3::Lerp(lSh, lHa, 0.52f) - bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
-                rEl = Vec3::Lerp(rSh, rHa, 0.52f) + bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
-            } else {
-                lEl = lSh - bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
-                rEl = rSh + bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
-                lHa = lEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
-                rHa = rEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
-            }
-
-            Vec3 lHip{}, rHip{}, lKn{}, rKn{}, lFt{}, rFt{};
-            if (standHeight < 0.68f) {
-                lHip = pelvis - bodyRight * 0.12f;
-                rHip = pelvis + bodyRight * 0.12f;
-                lKn = lHip - bodyForward * 0.42f;
-                rKn = rHip - bodyForward * 0.42f;
-                lFt = lKn - bodyForward * 0.42f;
-                rFt = rKn - bodyForward * 0.42f;
-            } else {
-                float headCrouch = std::clamp((1.38f - standHeight) / 0.42f, 0.0f, 1.0f);
-                float pelvisCrouch = std::clamp((0.82f - pelvisHeight) / 0.26f, 0.0f, 1.0f);
-                float crouchFactor = std::max(headCrouch, pelvisCrouch);
-
-                float hipHalfW = 0.11f + 0.04f * crouchFactor;
-                float kneeOutW = 0.11f + 0.13f * crouchFactor;
-                float kneeFwd = 0.03f + 0.34f * crouchFactor;
-                float footBack = 0.12f * crouchFactor;
-
-                lHip = pelvis - bodyRight * hipHalfW;
-                rHip = pelvis + bodyRight * hipHalfW;
-                lFt = feet - bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
-                rFt = feet + bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
-
-                lKn = Vec3::Lerp(lHip, lFt, 0.50f) - bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
-                rKn = Vec3::Lerp(rHip, rFt, 0.50f) + bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
-            }
-
-            GameEntityInfo info{};
-            info.entityAddress = e;
-            info.pawnAddress = pawn;
-            info.name = std::move(playerName);
-            info.operatorName = std::move(operatorName);
-            info.health = hp;
-            info.teamId = teamId;
-            info.isFriendly = !isEnemy;
-            info.isBot = isBot;
-            info.isVisible = visible;
-            info.hasRealSkeleton = hasRealSkel;
-            info.feetPos = feet;
-            info.headPos = head;
-            info.headTopPos = head + Vec3{ 0.0f, 0.0f, 0.15f };
-            info.neckPos = neck;
-            info.chestPos = chest;
-            info.pelvisPos = pelvis;
-
-            info.skeletonSegments = {
-                { head, neck }, { neck, chest }, { chest, spine }, { spine, pelvis },
-                { chest, lSh }, { lSh, lEl }, { lEl, lHa },
-                { chest, rSh }, { rSh, rEl }, { rEl, rHa },
-                { pelvis, lHip }, { lHip, lKn }, { lKn, lFt },
-                { pelvis, rHip }, { rHip, rKn }, { rKn, rFt }
-            };
-
-            constexpr float halfExt = 0.36f;
-            float z0 = feet.z;
-            float z1 = info.headTopPos.z;
-            info.box3DCorners[0] = { feet.x - halfExt, feet.y - halfExt, z0 };
-            info.box3DCorners[1] = { feet.x + halfExt, feet.y - halfExt, z0 };
-            info.box3DCorners[2] = { feet.x + halfExt, feet.y + halfExt, z0 };
-            info.box3DCorners[3] = { feet.x - halfExt, feet.y + halfExt, z0 };
-            info.box3DCorners[4] = { feet.x - halfExt, feet.y - halfExt, z1 };
-            info.box3DCorners[5] = { feet.x + halfExt, feet.y - halfExt, z1 };
-            info.box3DCorners[6] = { feet.x + halfExt, feet.y + halfExt, z1 };
-            info.box3DCorners[7] = { feet.x - halfExt, feet.y + halfExt, z1 };
-
-            list.push_back(std::move(info));
-        }
-    }
-
-    g_Diag.entityCount = static_cast<int>(list.size());
-    g_Diag.skeletonCount = realSkeletons;
-    return list;
-}
-
-std::vector<GameGadgetInfo> GetGadgets() {
-    std::vector<GameGadgetInfo> result;
-    if (!g_Settings.utilityEsp.enabled && !g_Settings.utilityEsp.debugGadgetScan) {
-        g_Diag.gadgetCount = 0;
         return result;
     }
 
-    int localTeam = -1;
-    if (g_CachedLocalEnt != 0) {
-        uintptr_t localRep = SafeReadPtr(g_CachedLocalEnt + 0xA8);
-        if (localRep) SafeRead(localRep + 0x19E, localTeam);
+    uintptr_t listPtr = SafeReadPtr(gameMgr + Offsets::EntityList);
+    uint32_t rawCount = 0;
+    SafeRead(gameMgr + Offsets::EntityCount, rawCount);
+
+    int count = static_cast<int>(rawCount & 0xFFFF);
+    if (!listPtr || count <= 0 || count > 128) {
+        g_Diag.entityCount = 0;
+        g_Diag.skeletonCount = 0;
+        return result;
     }
 
-    std::unordered_set<uintptr_t> seen;
-    if (g_CachedLocalEnt) seen.insert(g_CachedLocalEnt);
-    if (g_CachedLocalPawn) seen.insert(g_CachedLocalPawn);
+    int localTeam = (g_CachedLocalEnt != 0) ? ReadEntityTeam(g_CachedLocalEnt) : -1;
+    std::unordered_set<uintptr_t> seenEntities;
+    int skelCount = 0;
 
-    struct Pool { uintptr_t listPtr; uint32_t count; bool isGadgetPool; };
-    std::vector<Pool> pools;
-    std::unordered_set<uintptr_t> seenLists;
+    for (int i = 0; i < count; ++i) {
+        uintptr_t e = SafeReadPtr(listPtr + static_cast<size_t>(i) * sizeof(uintptr_t));
+        if (!e || seenEntities.count(e)) continue;
+        seenEntities.insert(e);
 
-    auto probeContainer = [&](uintptr_t container, uintptr_t listOff, bool isGadgetPool) {
-        uintptr_t listPtr = SafeReadPtr(container + listOff);
-        if (!listPtr) return;
-        uint64_t secondQword = 0;
-        if (!SafeRead(container + listOff + 0x8, secondQword)) return;
+        if (e == g_CachedLocalEnt) continue;
 
-        if (Offsets::IsValidPtr(static_cast<uintptr_t>(secondQword)) && secondQword > listPtr && (secondQword - listPtr) % 8 == 0) {
-            uint64_t vecCount = (secondQword - listPtr) / 8;
-            if (vecCount >= 1 && vecCount <= 256 && seenLists.insert(listPtr).second) {
-                pools.push_back({ listPtr, static_cast<uint32_t>(vecCount), isGadgetPool });
-                return;
-            }
-        }
-        uint32_t cnt = static_cast<uint32_t>(secondQword & 0x3FF);
-        if (cnt >= 1 && cnt <= 256 && seenLists.insert(listPtr).second) {
-            pools.push_back({ listPtr, cnt, isGadgetPool });
-        }
-    };
+        uintptr_t p1 = ResolvePawnFromEntity(e);
+        uintptr_t obj = Offsets::EntityObject ? SafeReadPtr(e + Offsets::EntityObject) : 0;
+        uintptr_t pawn = p1 ? p1 : (obj ? obj : e);
+        if (g_CachedLocalPawn != 0 && pawn == g_CachedLocalPawn) continue;
 
-    const uintptr_t gmRvas[] = { Offsets::GadgetManager, 0x5E98408, 0x51CB788 };
-    for (uintptr_t rva : gmRvas) {
-        uintptr_t gm = Root(rva);
-        if (!gm) continue;
-        for (uintptr_t off = 0; off <= 0x180; off += 0x8) {
-            probeContainer(gm, off, true);
+        bool isBot = (p1 == 0 && obj == 0);
+
+        int hp = ReadEntityHealth(e, pawn);
+        if (hp <= 0) continue;
+
+        Vec3 groundPos = ResolveEntityGroundPos(e, pawn);
+
+        GameEntityInfo info{};
+        info.entityAddress = e;
+        info.pawnAddress = pawn;
+        info.health = hp;
+        info.isBot = isBot;
+        info.teamId = ReadEntityTeam(e);
+
+        if (isBot) {
+            info.isFriendly = false;
+        } else if (localTeam != -1 && info.teamId != -1) {
+            info.isFriendly = (info.teamId == localTeam);
+        } else {
+            info.isFriendly = false;
         }
-        const uintptr_t subs[] = { 0x40, 0x38, 0x48, 0x50, 0x60, 0x70, 0x88 };
-        for (uintptr_t sub : subs) {
-            uintptr_t inner = SafeReadPtr(gm + sub);
-            if (inner && inner != gm) {
-                for (uintptr_t off = 0; off <= 0x60; off += 0x8) {
-                    probeContainer(inner, off, true);
-                }
-            }
+
+        info.name = ReadEntityName(e, i, isBot);
+        info.operatorName = isBot ? "AI / Terrorist" : "Player";
+        info.isVisible = CheckPawnVisible(e, pawn);
+
+        info.hasRealSkeleton = ResolveValidatedSkeleton(e, pawn, groundPos, info);
+        if (!info.hasRealSkeleton && !IsValidPos(groundPos)) {
+            continue;
         }
+
+        if (info.hasRealSkeleton) {
+            skelCount++;
+        }
+
+        BuildFallbackBodyAnd3DBox(info, groundPos);
+        result.push_back(std::move(info));
     }
 
-    uintptr_t nm = Root(Offsets::NetworkManager);
-    if (!nm) nm = Root(0x51B8958);
-    if (nm) {
-        uintptr_t p1 = SafeReadPtr(nm + 0xF0);
-        if (p1) {
-            for (uintptr_t sub = 0; sub <= 0x60; sub += 0x8) {
-                probeContainer(p1, sub, true);
-            }
-        }
-    }
-
-    for (const auto& pool : pools) {
-        for (uint32_t i = 0; i < pool.count; ++i) {
-            uintptr_t obj = SafeReadPtr(pool.listPtr + i * sizeof(uintptr_t));
-            if (!obj || !seen.insert(obj).second) continue;
-
-            // Sla player-entities over
-            if (ResolvePawnFromEntity(obj) != 0) continue;
-
-            uint32_t typeHash = 0;
-            SafeRead(obj + Offsets::GadgetTypeHash, typeHash);
-
-            UtilityType uType = UtilityType::Deployable;
-            std::string label;
-            bool isKnown = false;
-
-            if (typeHash != 0) {
-                uint32_t hi = typeHash >> 12;
-                if (hi == 0x1) { uType = UtilityType::Grenade; label = "GRENADE"; isKnown = true; }
-                else if (hi == 0x2) { uType = UtilityType::Smoke; label = "SMOKE"; isKnown = true; }
-                else if (hi == 0x3) { uType = UtilityType::Flashbang; label = "FLASH"; isKnown = true; }
-                else if (hi == 0x4) { uType = UtilityType::Explosive; label = "EXPLOSIVE"; isKnown = true; }
-                else if (hi == 0x5) { uType = UtilityType::Deployable; label = "GADGET"; isKnown = true; }
-            }
-
-            if (!isKnown) {
-                const uintptr_t nameOffs[] = { 0x10, 0x18, 0x30, 0xA8 };
-                for (uintptr_t no : nameOffs) {
-                    uintptr_t sp = SafeReadPtr(obj + no);
-                    if (!sp) continue;
-                    std::string s = SafeReadAsciiString(sp, 32);
-                    if (s.empty()) continue;
-                    if (s.find("Frag") != std::string::npos || s.find("Grenade") != std::string::npos) { uType = UtilityType::Grenade; label = "FRAG"; isKnown = true; break; }
-                    if (s.find("Smoke") != std::string::npos || s.find("Gas") != std::string::npos) { uType = UtilityType::Smoke; label = "SMOKE"; isKnown = true; break; }
-                    if (s.find("Flash") != std::string::npos || s.find("Stun") != std::string::npos) { uType = UtilityType::Flashbang; label = "FLASH"; isKnown = true; break; }
-                    if (s.find("C4") != std::string::npos || s.find("Nitro") != std::string::npos || s.find("Claymore") != std::string::npos || s.find("Breach") != std::string::npos) { uType = UtilityType::Explosive; label = "EXPLOSIVE"; isKnown = true; break; }
-                    if (s.find("Drone") != std::string::npos) { uType = UtilityType::Deployable; label = "DRONE"; isKnown = true; break; }
-                    if (s.find("Cam") != std::string::npos || s.find("Valk") != std::string::npos) { uType = UtilityType::Deployable; label = "CAMERA"; isKnown = true; break; }
-                }
-            }
-
-            if (!isKnown && !g_Settings.utilityEsp.debugGadgetScan) continue;
-            if (!isKnown) {
-                char buf[32];
-                snprintf(buf, sizeof(buf), "OBJ 0x%X", typeHash);
-                label = buf;
-            }
-
-            if (!g_Settings.utilityEsp.debugGadgetScan) {
-                if (uType == UtilityType::Grenade && !g_Settings.utilityEsp.grenadeIndicators) continue;
-                if (uType == UtilityType::Smoke && !g_Settings.utilityEsp.smokeIndicators) continue;
-                if (uType == UtilityType::Flashbang && !g_Settings.utilityEsp.flashbangIndicators) continue;
-                if (uType == UtilityType::Explosive && !g_Settings.utilityEsp.explosiveGadgetIndicators) continue;
-                if (uType == UtilityType::Deployable && !g_Settings.utilityEsp.deployableGadgetIndicators) continue;
-            }
-
-            Vec3 pos{};
-            bool hasPos = false;
-            uintptr_t comp = SafeReadPtr(obj + Offsets::GadgetTransform);
-            if (comp && SafeRead(comp + Offsets::GadgetWorldPos, pos) && IsValidPos(pos)) {
-                hasPos = true;
-            } else if (SafeRead(obj + Offsets::GadgetWorldPos, pos) && IsValidPos(pos)) {
-                hasPos = true;
-            }
-            if (!hasPos) continue;
-
-            uint8_t stateFlags = 0;
-            SafeRead(obj + Offsets::GadgetState, stateFlags);
-            if (!g_Settings.utilityEsp.debugGadgetScan && (stateFlags & 0x02) != 0) continue;
-
-            uint8_t gTeam = 255;
-            SafeRead(obj + Offsets::GadgetTeamId, gTeam);
-            bool isEnemy = (localTeam == -1 || gTeam == 255 || static_cast<int>(gTeam) != localTeam);
-
-            float fuse = 0.0f;
-            float rawFuse = 0.0f;
-            if (SafeRead(obj + Offsets::GadgetFuse, rawFuse) && rawFuse > 0.0f && rawFuse < 30.0f) {
-                fuse = rawFuse;
-            }
-
-            GameGadgetInfo gInfo{};
-            gInfo.address = obj;
-            gInfo.label = std::move(label);
-            gInfo.type = uType;
-            gInfo.worldPos = pos;
-            gInfo.isEnemy = isEnemy;
-            gInfo.isVisible = !g_Settings.utilityEsp.utilityVisibility || ((stateFlags & 0x04) != 0);
-            gInfo.isArmed = (stateFlags & 0x01) != 0;
-            gInfo.remainingFuse = fuse;
-            result.push_back(std::move(gInfo));
-        }
-    }
-
-    g_Diag.gadgetCount = static_cast<int>(result.size());
+    g_Diag.entityCount = static_cast<int>(result.size());
+    g_Diag.skeletonCount = skelCount;
     return result;
+}
+
+std::vector<GameGadgetInfo> GetGadgets() {
+    std::vector<GameGadgetInfo> gadgets;
+
+    uintptr_t gm = Root(Offsets::GadgetManager);
+    if (!gm) gm = Root(0x5E98408);
+    if (!gm) {
+        g_Diag.gadgetCount = 0;
+        return gadgets;
+    }
+
+    uintptr_t listPtr = SafeReadPtr(gm + Offsets::GadgetList);
+    uint32_t rawCount = 0;
+    SafeRead(gm + Offsets::GadgetCount, rawCount);
+    int count = static_cast<int>(rawCount & 0xFFFF);
+
+    if (!listPtr || count <= 0 || count > 256) {
+        g_Diag.gadgetCount = 0;
+        return gadgets;
+    }
+
+    int localTeam = (g_CachedLocalEnt != 0) ? ReadEntityTeam(g_CachedLocalEnt) : -1;
+
+    for (int i = 0; i < count; ++i) {
+        uintptr_t gObj = SafeReadPtr(listPtr + static_cast<size_t>(i) * sizeof(uintptr_t));
+        if (!gObj) continue;
+
+        Vec3 pos{};
+        uintptr_t trans = SafeReadPtr(gObj + Offsets::GadgetTransform);
+        if (!trans || !SafeRead(trans + Offsets::GadgetWorldPos, pos) || !IsValidPos(pos)) {
+            if (!SafeRead(gObj + Offsets::GadgetWorldPos, pos) || !IsValidPos(pos)) continue;
+        }
+
+        uint32_t typeHash = 0;
+        SafeRead(gObj + Offsets::GadgetTypeHash, typeHash);
+        float fuse = 0.0f;
+        SafeRead(gObj + Offsets::GadgetFuse, fuse);
+        int teamId = -1;
+        SafeRead(gObj + Offsets::GadgetTeamId, teamId);
+
+        GameGadgetInfo info{};
+        info.address = gObj;
+        info.worldPos = pos;
+        info.remainingFuse = (fuse > 0.0f && fuse < 30.0f) ? fuse : 0.0f;
+        info.isEnemy = (localTeam == -1 || teamId == -1) ? true : (teamId != localTeam);
+
+        uint32_t bucket = typeHash % 5;
+        if (bucket == 0) {
+            info.type = UtilityType::Explosive;
+            info.label = "C4 / Breaching";
+            if (!g_Settings.utilityEsp.explosiveGadgetIndicators && !g_Settings.utilityEsp.debugGadgetScan) continue;
+        } else if (bucket == 1) {
+            info.type = UtilityType::Grenade;
+            info.label = "Frag / Projectile";
+            if (!g_Settings.utilityEsp.grenadeIndicators && !g_Settings.utilityEsp.debugGadgetScan) continue;
+        } else if (bucket == 2) {
+            info.type = UtilityType::Smoke;
+            info.label = "Smoke";
+            if (!g_Settings.utilityEsp.smokeIndicators && !g_Settings.utilityEsp.debugGadgetScan) continue;
+        } else if (bucket == 3) {
+            info.type = UtilityType::Flashbang;
+            info.label = "Flash / Stun";
+            if (!g_Settings.utilityEsp.flashbangIndicators && !g_Settings.utilityEsp.debugGadgetScan) continue;
+        } else {
+            info.type = UtilityType::Deployable;
+            info.label = "Gadget / Drone";
+            if (!g_Settings.utilityEsp.deployableGadgetIndicators && !g_Settings.utilityEsp.debugGadgetScan) continue;
+        }
+
+        gadgets.push_back(std::move(info));
+    }
+
+    g_Diag.gadgetCount = static_cast<int>(gadgets.size());
+    return gadgets;
 }
 
 InternalDiagnostics GetDiagnostics() {

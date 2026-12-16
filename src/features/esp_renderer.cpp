@@ -89,7 +89,7 @@ void RenderBackgroundVisuals(float screenW, float screenH) {
     const auto gadgets = InternalFeatures::GetGadgets();
     const auto diag = InternalFeatures::GetDiagnostics();
 
-    // 3. Top-Left Diagnostic HUD (FPS + Camera + Players + Skeletons)
+    // 3. Top-Left Diagnostic HUD
     if (g_Settings.misc.fpsDisplay) {
         char hudText[256];
         double vFovDeg = cam.valid ? (std::atan(cam.fovY) * 2.0 * (180.0 / 3.14159265358979323846)) : 0.0;
@@ -147,11 +147,13 @@ void RenderBackgroundVisuals(float screenW, float screenH) {
         }
     }
 
-    // 5. Player ESP (gesynchroniseerd met dezelfde Present frame — nul wobble)
+    // 5. Player ESP
     if (!g_Settings.esp.enabled) return;
 
     const ImU32 outlineCol = IM_COL32(8, 10, 14, 215);
     const ImU32 skelCol = g_Settings.esp.skeletonColor.ToImU32();
+    ImFont* font = ImGui::GetFont();
+    const float fontSize = std::clamp(g_Settings.esp.espFontSize, 10.0f, 22.0f);
 
     for (const auto& ent : entities) {
         if (ent.health <= 0) continue;
@@ -263,34 +265,34 @@ void RenderBackgroundVisuals(float screenW, float screenH) {
 
         float topLabelY = boxY - 4.0f;
         if (g_Settings.esp.operatorNames && !ent.operatorName.empty()) {
-            ImVec2 sz = ImGui::CalcTextSize(ent.operatorName.c_str());
+            ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, ent.operatorName.c_str());
             topLabelY -= sz.y;
-            dl->AddText(ImVec2(centerX - sz.x * 0.5f + 1.0f, topLabelY + 1.0f), outlineCol, ent.operatorName.c_str());
-            dl->AddText(ImVec2(centerX - sz.x * 0.5f, topLabelY), g_Settings.esp.operatorNameColor.ToImU32(), ent.operatorName.c_str());
+            dl->AddText(font, fontSize, ImVec2(centerX - sz.x * 0.5f + 1.0f, topLabelY + 1.0f), outlineCol, ent.operatorName.c_str());
+            dl->AddText(font, fontSize, ImVec2(centerX - sz.x * 0.5f, topLabelY), g_Settings.esp.operatorNameColor.ToImU32(), ent.operatorName.c_str());
             topLabelY -= 2.0f;
         }
         if (g_Settings.esp.playerNames && !ent.name.empty()) {
-            ImVec2 sz = ImGui::CalcTextSize(ent.name.c_str());
+            ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, ent.name.c_str());
             topLabelY -= sz.y;
-            dl->AddText(ImVec2(centerX - sz.x * 0.5f + 1.0f, topLabelY + 1.0f), outlineCol, ent.name.c_str());
-            dl->AddText(ImVec2(centerX - sz.x * 0.5f, topLabelY), g_Settings.esp.playerNameColor.ToImU32(), ent.name.c_str());
+            dl->AddText(font, fontSize, ImVec2(centerX - sz.x * 0.5f + 1.0f, topLabelY + 1.0f), outlineCol, ent.name.c_str());
+            dl->AddText(font, fontSize, ImVec2(centerX - sz.x * 0.5f, topLabelY), g_Settings.esp.playerNameColor.ToImU32(), ent.name.c_str());
         }
 
         float bottomLabelY = boxY + boxH + 3.0f;
         if (g_Settings.esp.healthText) {
             char hpBuf[24];
             snprintf(hpBuf, sizeof(hpBuf), "%d HP", ent.health);
-            ImVec2 sz = ImGui::CalcTextSize(hpBuf);
-            dl->AddText(ImVec2(centerX - sz.x * 0.5f + 1.0f, bottomLabelY + 1.0f), outlineCol, hpBuf);
-            dl->AddText(ImVec2(centerX - sz.x * 0.5f, bottomLabelY), g_Settings.esp.healthTextColor.ToImU32(), hpBuf);
+            ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, hpBuf);
+            dl->AddText(font, fontSize, ImVec2(centerX - sz.x * 0.5f + 1.0f, bottomLabelY + 1.0f), outlineCol, hpBuf);
+            dl->AddText(font, fontSize, ImVec2(centerX - sz.x * 0.5f, bottomLabelY), g_Settings.esp.healthTextColor.ToImU32(), hpBuf);
             bottomLabelY += sz.y + 1.0f;
         }
         if (g_Settings.esp.distance) {
             char distBuf[32];
             snprintf(distBuf, sizeof(distBuf), "[%.1fm]", dist);
-            ImVec2 sz = ImGui::CalcTextSize(distBuf);
-            dl->AddText(ImVec2(centerX - sz.x * 0.5f + 1.0f, bottomLabelY + 1.0f), outlineCol, distBuf);
-            dl->AddText(ImVec2(centerX - sz.x * 0.5f, bottomLabelY), g_Settings.esp.distanceColor.ToImU32(), distBuf);
+            ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, distBuf);
+            dl->AddText(font, fontSize, ImVec2(centerX - sz.x * 0.5f + 1.0f, bottomLabelY + 1.0f), outlineCol, distBuf);
+            dl->AddText(font, fontSize, ImVec2(centerX - sz.x * 0.5f, bottomLabelY), g_Settings.esp.distanceColor.ToImU32(), distBuf);
         }
     }
 }
