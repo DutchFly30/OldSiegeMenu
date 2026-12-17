@@ -41,11 +41,12 @@ namespace {
 
     void CleanupRenderTarget() {
         if (g_MainRTV) {
-            g_MainRTV->Release();
-            g_MainRTV = nullptr;
+            g_Context->OMSetRenderTargets(1, &g_MainRTV, nullptr);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         }
     }
 
+    // src/hooks/dx11_hook.cpp — aanpassing in hkWndProc
     LRESULT __stdcall hkWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         if (uMsg == WM_KEYDOWN && wParam == static_cast<WPARAM>(g_Settings.misc.menuHotkey.vkCode)) {
             MenuUI::g_IsOpen = !MenuUI::g_IsOpen;
@@ -54,13 +55,15 @@ namespace {
 
         if (MenuUI::g_IsOpen) {
             ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
+            // Blokkeer muis- en toetsenbord-events richting de game zodat je niet per ongeluk schiet of klikt in-game
             switch (uMsg) {
-                case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
-                case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
-                case WM_MBUTTONDOWN: case WM_MBUTTONUP:
-                case WM_MOUSEWHEEL:  case WM_MOUSEMOVE:
-                case WM_KEYDOWN:     case WM_KEYUP:     case WM_CHAR:
-                    return 0;
+            case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+            case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+            case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+            case WM_MOUSEWHEEL:  case WM_MOUSEMOVE:
+            case WM_KEYDOWN:     case WM_KEYUP:     case WM_CHAR:
+            case WM_SYSKEYDOWN:  case WM_SYSKEYUP:
+                return 0;
             }
         }
 

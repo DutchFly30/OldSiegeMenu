@@ -10,13 +10,12 @@
 namespace MenuUI {
 
     namespace {
-        const char* kTabNames[11] = {
+        // Dubbele 'Team Check' en 'Wall Check' tabs verwijderd (9 tabs over)
+        const char* kTabNames[9] = {
             "Home",
             "Aimbot",
             "Silent Aim",
             "ESP",
-            "Team Check",
-            "Wall Check",
             "Triggerbot",
             "Utility ESP",
             "Camera",
@@ -27,6 +26,45 @@ namespace MenuUI {
         const char* kProfileNames[4] = { "Default", "Legit", "Tournament", "Custom" };
         char g_StatusToast[128] = "Ready — Injected into RainbowSix.exe";
 
+        bool WasKeyPressedEdge(int vk) {
+            static bool prev[256] = { false };
+            if (vk <= 0 || vk >= 256) return false;
+            bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            bool edge = down && !prev[vk];
+            prev[vk] = down;
+            return edge;
+        }
+
+        void HandleMenuKeyNavigation(int tabCount) {
+            if (!g_IsOpen || tabCount <= 0) return;
+
+            // Numpad 4 / Left Arrow -> vorige tab; Numpad 6 / Right Arrow -> volgende tab
+            if (WasKeyPressedEdge(VK_LEFT) || WasKeyPressedEdge(VK_NUMPAD4)) {
+                g_ActiveTab = (g_ActiveTab - 1 + tabCount) % tabCount;
+            }
+            if (WasKeyPressedEdge(VK_RIGHT) || WasKeyPressedEdge(VK_NUMPAD6)) {
+                g_ActiveTab = (g_ActiveTab + 1) % tabCount;
+            }
+
+            // Numpad 8 / Up Arrow en Numpad 2 / Down Arrow scrollen soepel door het actieve paneel
+            if ((GetAsyncKeyState(VK_UP) & 0x8000) || (GetAsyncKeyState(VK_NUMPAD8) & 0x8000)) {
+                float y = ImGui::GetScrollY();
+                ImGui::SetScrollY(y > 12.0f ? y - 12.0f : 0.0f);
+            }
+            if ((GetAsyncKeyState(VK_DOWN) & 0x8000) || (GetAsyncKeyState(VK_NUMPAD2) & 0x8000)) {
+                float y = ImGui::GetScrollY();
+                float maxY = ImGui::GetScrollMaxY();
+                ImGui::SetScrollY(y + 12.0f < maxY ? y + 12.0f : maxY);
+            }
+
+            // Numpad 5 / Enter bevestigt actieve focus indien van toepassing
+            if (WasKeyPressedEdge(VK_NUMPAD5)) {
+                ImGuiIO& io = ImGui::GetIO();
+                io.AddKeyEvent(ImGuiKey_Enter, true);
+                io.AddKeyEvent(ImGuiKey_Enter, false);
+            }
+        }
+
         void RenderHomeTab() {
             const auto diag = InternalFeatures::GetDiagnostics();
 
@@ -36,7 +74,7 @@ namespace MenuUI {
                 "Camera: %s", diag.cameraSource.c_str());
             ImGui::Text("Active Entities: %d (Real Skeletons: %d) | Active Gadgets: %d",
                 diag.entityCount, diag.skeletonCount, diag.gadgetCount);
-            ImGui::Text("Hotkeys: INSERT = Toggle Menu | END = Unload DLL");
+            ImGui::Text("Hotkeys: INSERT = Toggle Menu | END = Unload DLL | Arrows / Numpad = Navigate");
             ImGui::Spacing();
             if (ImGui::Button("Verify / Scan Offsets", ImVec2(190, 30))) {
                 Offsets::ScanAllSignatures(false);
@@ -171,26 +209,6 @@ namespace MenuUI {
             UITheme::EndSectionCard();
         }
 
-        void RenderTeamCheckTab() {
-            auto& s = g_Settings.teamCheck;
-            UITheme::BeginSectionCard("tc_main", "TEAM IDENTIFICATION & FILTERS");
-            UITheme::ToggleSwitch("Enable Team Check", &s.enabled);
-            UITheme::ToggleSwitch("Show Enemy Players", &s.enemyFilter);
-            UITheme::ToggleSwitch("Show Friendly Players", &s.friendlyFilter);
-            UITheme::ColorPickerCard("Enemy Color", s.enemyColor);
-            UITheme::ColorPickerCard("Friendly Color", s.friendlyColor);
-            UITheme::EndSectionCard();
-        }
-
-        void RenderWallCheckTab() {
-            auto& s = g_Settings.wallCheck;
-            UITheme::BeginSectionCard("wc_main", "WALL / SPOTTED VISIBILITY CHECK");
-            UITheme::ToggleSwitch("Enable Wall / Spotted Check", &s.enabled);
-            UITheme::ColorPickerCard("Visible Target Color", s.visibleTargetColor);
-            UITheme::ColorPickerCard("Occluded Target Color", s.occludedTargetColor);
-            UITheme::EndSectionCard();
-        }
-
         void RenderTriggerbotTab() {
             auto& s = g_Settings.triggerbot;
             UITheme::BeginSectionCard("tb_main", "TRIGGERBOT SETTINGS");
@@ -241,26 +259,6 @@ namespace MenuUI {
             ImGui::SameLine();
             if (ImGui::Button("120 deg", ImVec2(85, 28))) s.cameraFov = 120.0f;
             UITheme::EndSectionCard();
-
-            UITheme::BeginSectionCard("cam_viewmodel", "GUN FORWARD / VIEWMODEL FOV");
-            UITheme::ToggleSwitch("Enable Gun Forward (Viewmodel FOV)", &s.customWeaponFov);
-            ImGui::SliderFloat("Gun Forward Scale", &s.weaponFovScale, 0.75f, 1.60f, "%.2fx");
-            ImGui::Spacing();
-            if (ImGui::Button("Default (1.00x)", ImVec2(125, 28))) {
-                s.customWeaponFov = true;
-                s.weaponFovScale = 1.00f;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Forward (1.25x)", ImVec2(125, 28))) {
-                s.customWeaponFov = true;
-                s.weaponFovScale = 1.25f;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Max Forward (1.45x)", ImVec2(145, 28))) {
-                s.customWeaponFov = true;
-                s.weaponFovScale = 1.45f;
-            }
-            UITheme::EndSectionCard();
         }
 
         void RenderGlowTab() {
@@ -298,6 +296,9 @@ namespace MenuUI {
 
     void Render() {
         if (!g_IsOpen) return;
+
+        constexpr int kTabCount = 9;
+        if (g_ActiveTab < 0 || g_ActiveTab >= kTabCount) g_ActiveTab = 0;
 
         ImGui::SetNextWindowSize(ImVec2(1060.0f * g_Settings.misc.interfaceScaling, 680.0f * g_Settings.misc.interfaceScaling), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSizeConstraints(ImVec2(860.0f, 540.0f), ImVec2(1600.0f, 1050.0f));
@@ -338,7 +339,7 @@ namespace MenuUI {
 
         ImGui::SetCursorPos(ImVec2(8.0f, bodyY + 10.0f));
         ImGui::BeginChild("##SidebarNav", ImVec2(sidebarW - 16.0f, bodyH - 20.0f), false);
-        for (int i = 0; i < 11; ++i) {
+        for (int i = 0; i < kTabCount; ++i) {
             if (UITheme::NavButton(kTabNames[i], g_ActiveTab == i)) {
                 g_ActiveTab = i;
             }
@@ -348,18 +349,18 @@ namespace MenuUI {
         // 3. Main Content Panel
         ImGui::SetCursorPos(ImVec2(sidebarW + 14.0f, bodyY + 12.0f));
         ImGui::BeginChild("##MainContent", ImVec2(winSize.x - sidebarW - 28.0f, bodyH - 24.0f), false);
+        HandleMenuKeyNavigation(kTabCount);
+
         switch (g_ActiveTab) {
-        case 0:  RenderHomeTab(); break;
-        case 1:  RenderAimbotTab(); break;
-        case 2:  RenderSilentAimTab(); break;
-        case 3:  RenderEspTab(); break;
-        case 4:  RenderTeamCheckTab(); break;
-        case 5:  RenderWallCheckTab(); break;
-        case 6:  RenderTriggerbotTab(); break;
-        case 7:  RenderUtilityEspTab(); break;
-        case 8:  RenderCameraTab(); break;
-        case 9:  RenderGlowTab(); break;
-        case 10: RenderMiscTab(); break;
+        case 0: RenderHomeTab(); break;
+        case 1: RenderAimbotTab(); break;
+        case 2: RenderSilentAimTab(); break;
+        case 3: RenderEspTab(); break;
+        case 4: RenderTriggerbotTab(); break;
+        case 5: RenderUtilityEspTab(); break;
+        case 6: RenderCameraTab(); break;
+        case 7: RenderGlowTab(); break;
+        case 8: RenderMiscTab(); break;
         }
         ImGui::EndChild();
 

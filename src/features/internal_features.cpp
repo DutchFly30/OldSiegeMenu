@@ -55,6 +55,47 @@ namespace InternalFeatures {
         // Diagnostics
         InternalDiagnostics g_Diag{};
 
+        // Voorbeeld van een snelle page-cache in InternalFeatures (leeg deze aan het begin van Tick())
+        struct PageAccessCache {
+            ULONGLONG tickMs = 0;
+            std::unordered_map<uintptr_t, bool> readablePages;
+            std::unordered_map<uintptr_t, bool> writablePages;
+
+            void BeginFrame(ULONGLONG nowMs) {
+                if (nowMs != tickMs) {
+                    tickMs = nowMs;
+                    readablePages.clear();
+                    writablePages.clear();
+                }
+            }
+        };
+
+        inline PageAccessCache g_PageCache;
+
+        bool IsReadableAddressFast(uintptr_t addr, size_t size) {
+            if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL || size == 0) return false;
+            g_PageCache.BeginFrame(GetTickCount64());
+
+            constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(0xFFF);
+            uintptr_t pageStart = addr & kPageMask;
+            uintptr_t pageEnd = (addr + size - 1) & kPageMask;
+
+            for (uintptr_t page = pageStart; page <= pageEnd; page += 0x1000) {
+                auto it = g_PageCache.readablePages.find(page);
+                if (it != g_PageCache.readablePages.end()) {
+                    if (!it->second) return false;
+                    continue;
+                }
+                MEMORY_BASIC_INFORMATION mbi{};
+                bool ok = (VirtualQuery(reinterpret_cast<LPCVOID>(page), &mbi, sizeof(mbi)) != 0) &&
+                    (mbi.State == MEM_COMMIT) &&
+                    ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0);
+                g_PageCache.readablePages[page] = ok;
+                if (!ok) return false;
+            }
+            return true;
+        }
+
         bool IsReadableAddress(uintptr_t addr, size_t size) {
             if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL) return false;
             MEMORY_BASIC_INFORMATION mbi{};
@@ -77,24 +118,40 @@ namespace InternalFeatures {
             return (addr + size) <= regionEnd;
         }
 
+        // src/features/internal_features.cpp
         template <typename T>
         bool SafeRead(uintptr_t addr, T& out) {
-            if (!IsReadableAddress(addr, sizeof(T))) return false;
-            std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
-            return true;
+            if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL) return false;
+            __try {
+                out = *reinterpret_cast<const T*>(addr);
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                return false;
+            }
         }
 
         template <typename T>
         bool SafeWrite(uintptr_t addr, const T& val) {
-            if (!IsWritableAddress(addr, sizeof(T))) return false;
-            std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
-            return true;
+            if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL) return false;
+            __try {
+                *reinterpret_cast<T*>(addr) = val;
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                return false;
+            }
         }
 
         bool SafeReadBytes(uintptr_t addr, void* dst, size_t size) {
-            if (!IsReadableAddress(addr, size)) return false;
-            std::memcpy(dst, reinterpret_cast<const void*>(addr), size);
-            return true;
+            if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL || !dst || size == 0) return false;
+            __try {
+                std::memcpy(dst, reinterpret_cast<const void*>(addr), size);
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                return false;
+            }
         }
 
         uintptr_t SafeReadPtr(uintptr_t addr) {
@@ -807,11 +864,11 @@ namespace InternalFeatures {
         }
 
         bool PassesAimbotFilter(const GameEntityInfo& ent) {
+            // Vervang in PassesAimbotFilter (en zelfde patroon in Triggerbot & Silent Aim):
             if (ent.health <= 0) return false;
             if (g_Settings.aimbot.ignoreHostage && ent.isHostage) return false;
-            if (g_Settings.aimbot.ignoreTeammates && ent.isFriendly) return false;
-            if (g_Settings.aimbot.teamSelection == 0 && ent.isFriendly) return false;
-            if (g_Settings.aimbot.teamSelection == 1 && !ent.isFriendly) return false;
+            if (g_Settings.aimbot.teamSelection == 0 && ent.isFriendly) return false;  // Enemies Only
+            if (g_Settings.aimbot.teamSelection == 1 && !ent.isFriendly) return false; // Friendlies Only
             if (g_Settings.aimbot.visibilityCheck && !ent.isVisible) return false;
             return true;
         }
@@ -1369,6 +1426,120 @@ namespace InternalFeatures {
 
     InternalDiagnostics GetDiagnostics() {
         return g_Diag;
+    }
+
+    // Vervang in internal_features.cpp:
+// 1. Verwijder layout { 0x6A0, ... } als head-kandidaat (0x6A0 is weaponGrip!).
+// 2. Lees na het vinden van head/neck/chest/spine/pelvis/feet ook eyeFront (0x670) & weaponGrip (0x6A0).
+
+    static void BuildArticulatedLimbs(
+        GameEntityInfo& outInfo,
+        const Vec3& spine,
+        bool hasEyeFront, const Vec3& eyeFront,
+        bool hasWeaponGrip, const Vec3& weaponGrip,
+        const CameraViewData* camHint)
+    {
+        Vec3 head = outInfo.headPos;
+        Vec3 neck = outInfo.neckPos;
+        Vec3 chest = outInfo.chestPos;
+        Vec3 pelvis = outInfo.pelvisPos;
+        Vec3 feet = outInfo.feetPos;
+
+        Vec3 bodyForward{ 0.0f, 0.0f, 0.0f };
+        bool hasValidForward = false;
+        bool hasValidWeaponHold = false;
+
+        if (hasWeaponGrip) {
+            float gripDist = weaponGrip.DistanceTo(chest);
+            if (gripDist >= 0.08f && gripDist <= 0.85f) {
+                hasValidWeaponHold = true;
+            }
+            Vec3 fwdHoriz{ weaponGrip.x - chest.x, weaponGrip.y - chest.y, 0.0f };
+            if (fwdHoriz.LengthSq() > 0.002f) {
+                bodyForward = fwdHoriz.Normalized();
+                hasValidForward = true;
+            }
+        }
+
+        if (!hasValidForward && hasEyeFront) {
+            Vec3 eyeHoriz{ eyeFront.x - head.x, eyeFront.y - head.y, 0.0f };
+            if (eyeHoriz.LengthSq() > 0.001f) {
+                bodyForward = eyeHoriz.Normalized();
+                hasValidForward = true;
+            }
+        }
+
+        Vec3 bodyRight{ 1.0f, 0.0f, 0.0f };
+        if (hasValidForward) {
+            bodyRight = { bodyForward.y, -bodyForward.x, 0.0f };
+        }
+        else {
+            if (camHint && camHint->valid) {
+                Vec3 cr{ camHint->right.x, camHint->right.y, 0.0f };
+                if (cr.LengthSq() > 0.0001f) bodyRight = cr.Normalized();
+            }
+            bodyForward = { -bodyRight.y, bodyRight.x, 0.0f };
+        }
+
+        float standHeight = head.z - feet.z;
+        float pelvisHeight = pelvis.z - feet.z;
+        float heightRatio = std::clamp(standHeight / 1.52f, 0.45f, 1.15f);
+
+        // Schouders, ellebogen & handen
+        Vec3 lSh = chest - bodyRight * 0.18f;
+        Vec3 rSh = chest + bodyRight * 0.18f;
+        Vec3 lEl{}, rEl{}, lHa{}, rHa{};
+
+        if (hasValidWeaponHold) {
+            lHa = weaponGrip + bodyForward * 0.09f;
+            rHa = weaponGrip - bodyForward * 0.06f;
+            lEl = Vec3::Lerp(lSh, lHa, 0.52f) - bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
+            rEl = Vec3::Lerp(rSh, rHa, 0.52f) + bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
+        }
+        else {
+            lEl = lSh - bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
+            rEl = rSh + bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
+            lHa = lEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
+            rHa = rEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
+        }
+
+        // Heupen, knieën & voeten (met prone- en crouch-houding)
+        Vec3 lHip{}, rHip{}, lKn{}, rKn{}, lFt{}, rFt{};
+        if (standHeight < 0.68f) {
+            // Prone (liggend)
+            lHip = pelvis - bodyRight * 0.12f;
+            rHip = pelvis + bodyRight * 0.12f;
+            lKn = lHip - bodyForward * 0.42f;
+            rKn = rHip - bodyForward * 0.42f;
+            lFt = lKn - bodyForward * 0.42f;
+            rFt = rKn - bodyForward * 0.42f;
+        }
+        else {
+            float headCrouch = std::clamp((1.38f - standHeight) / 0.42f, 0.0f, 1.0f);
+            float pelvisCrouch = std::clamp((0.82f - pelvisHeight) / 0.26f, 0.0f, 1.0f);
+            float crouchFactor = std::max(headCrouch, pelvisCrouch);
+
+            float hipHalfW = 0.11f + 0.04f * crouchFactor;
+            float kneeOutW = 0.11f + 0.13f * crouchFactor;
+            float kneeFwd = 0.03f + 0.34f * crouchFactor;
+            float footBack = 0.12f * crouchFactor;
+
+            lHip = pelvis - bodyRight * hipHalfW;
+            rHip = pelvis + bodyRight * hipHalfW;
+            lFt = feet - bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
+            rFt = feet + bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
+
+            lKn = Vec3::Lerp(lHip, lFt, 0.50f) - bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
+            rKn = Vec3::Lerp(rHip, rFt, 0.50f) + bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
+        }
+
+        outInfo.skeletonSegments = {
+            { head, neck },   { neck, chest },  { chest, spine }, { spine, pelvis },
+            { chest, lSh },   { lSh, lEl },     { lEl, lHa },
+            { chest, rSh },   { rSh, rEl },     { rEl, rHa },
+            { pelvis, lHip }, { lHip, lKn },    { lKn, lFt },
+            { pelvis, rHip }, { rHip, rKn },    { rKn, rFt }
+        };
     }
 
 } // namespace InternalFeatures

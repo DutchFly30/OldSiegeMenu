@@ -63,3 +63,35 @@ namespace InternalFeatures {
     std::vector<GameGadgetInfo> GetGadgets();
     InternalDiagnostics GetDiagnostics();
 }
+
+// In internal_features.h toevoegen:
+const CameraViewData& GetCachedCamera();
+const std::vector<GameEntityInfo>& GetCachedEntities();
+const std::vector<GameGadgetInfo>& GetCachedGadgets();
+
+// In internal_features.cpp (in namespace {}):
+CameraViewData g_FrameCam{};
+std::vector<GameEntityInfo> g_FrameEntities;
+std::vector<GameGadgetInfo> g_FrameGadgets;
+ULONGLONG g_LastGadgetScanMs = 0;
+
+void Tick(float screenW, float screenH) {
+    Initialize();
+    UpdateGlow();
+    UpdateFov();
+
+    g_FrameCam = ReadLiveRenderCamera(screenW, screenH);
+    RefreshLocalPlayer(g_FrameCam.valid ? &g_FrameCam.translation : nullptr);
+
+    g_FrameEntities = GetEntities();
+
+    ULONGLONG now = GetTickCount64();
+    if (now - g_LastGadgetScanMs >= 60) {
+        g_LastGadgetScanMs = now;
+        g_FrameGadgets = GetGadgets();
+    }
+
+    RunAimbot(g_FrameCam, g_FrameEntities, screenW, screenH);
+    RunTriggerbot(g_FrameCam, g_FrameEntities, screenW, screenH);
+    RunSilentAimAndAntiAim(g_FrameCam, g_FrameEntities, screenW, screenH);
+}
