@@ -52,6 +52,28 @@ namespace InternalFeatures {
         uintptr_t g_LastTriggerTarget = 0;
         float g_SpinYaw = 0.0f;
 
+        // Frame snapshot cache (voorkomt dubbele reads in RenderBackgroundVisuals)
+        CameraViewData g_FrameCam{};
+        std::vector<GameEntityInfo> g_FrameEntities;
+        std::vector<GameGadgetInfo> g_FrameGadgets;
+        ULONGLONG g_LastGadgetScanMs = 0;
+
+        // Actieve glow kleur (laat g_Settings.glow.glowRed/Green/Blue intact)
+        float g_ActiveGlowR = 0.85f;
+        float g_ActiveGlowG = 0.15f;
+        float g_ActiveGlowB = 0.22f;
+
+        // Spotted negative lookup cooldown
+        std::unordered_map<uintptr_t, ULONGLONG> g_SpottedMissMs;
+
+        // Entity metadata cache (scheelt tientallen reads per entity per frame)
+        struct EntityMetaCacheEntry {
+            ULONGLONG lastRefreshMs = 0;
+            int teamId = -1;
+            std::string name;
+        };
+        std::unordered_map<uintptr_t, EntityMetaCacheEntry> g_EntityMetaCache;
+
         // Diagnostics
         InternalDiagnostics g_Diag{};
 
@@ -132,8 +154,20 @@ namespace InternalFeatures {
         }
 
         template <typename T>
+        bool SafeRead(uintptr_t addr, T& out) {
+            if (addr < 0x10000ULL || addr >(0x7FFFFFFFFFFFULL - sizeof(T))) return false;
+            __try {
+                out = *reinterpret_cast<const T*>(addr);
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                return false;
+            }
+        }
+
+        template <typename T>
         bool SafeWrite(uintptr_t addr, const T& val) {
-            if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL) return false;
+            if (addr < 0x10000ULL || addr >(0x7FFFFFFFFFFFULL - sizeof(T))) return false;
             __try {
                 *reinterpret_cast<T*>(addr) = val;
                 return true;
@@ -144,7 +178,8 @@ namespace InternalFeatures {
         }
 
         bool SafeReadBytes(uintptr_t addr, void* dst, size_t size) {
-            if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL || !dst || size == 0) return false;
+            if (!dst || size == 0 || size > 0x100000ULL) return false;
+            if (addr < 0x10000ULL || addr >(0x7FFFFFFFFFFFULL - size)) return false;
             __try {
                 std::memcpy(dst, reinterpret_cast<const void*>(addr), size);
                 return true;
@@ -154,24 +189,30 @@ namespace InternalFeatures {
             }
         }
 
+        std::string SafeReadAsciiString(uintptr_t addr, size_t maxLen = 32) {
+            if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL) return {};
+            char buf[64]{};
+            size_t limit = std::min<size_t>(maxLen, sizeof(buf) - 1);
+            size_t toEndOfPage = 0x1000 - (addr & 0xFFF);
+            size_t readLen = std::min(limit, toEndOfPage);
+            if (!SafeReadBytes(addr, buf, readLen)) return {};
+
+            std::string out;
+            out.reserve(readLen);
+            for (size_t i = 0; i < readLen; ++i) {
+                char c = buf[i];
+                if (c < 0x20 || c > 0x7E) break;
+                out.push_back(c);
+            }
+            return out;
+        }
+
         uintptr_t SafeReadPtr(uintptr_t addr) {
             uintptr_t val = 0;
             if (!SafeRead(addr, val)) return 0;
             return Offsets::IsValidPtr(val) ? val : 0;
         }
 
-        std::string SafeReadAsciiString(uintptr_t addr, size_t maxLen = 32) {
-            if (!IsReadableAddress(addr, 1)) return {};
-            char buf[64]{};
-            size_t limit = std::min<size_t>(maxLen, sizeof(buf) - 1);
-            for (size_t i = 0; i < limit; ++i) {
-                char c = 0;
-                if (!SafeRead(addr + i, c)) break;
-                if (c < 0x20 || c > 0x7E) break;
-                buf[i] = c;
-            }
-            return std::string(buf);
-        }
 
         std::string ToLowerAscii(const std::string& in) {
             std::string out = in;
@@ -202,15 +243,18 @@ namespace InternalFeatures {
         }
 
         bool IsOrthonormalCamera(const Vec3& r, const Vec3& u, const Vec3& f, const Vec3& t) {
-            if (std::isnan(r.x) || std::isnan(u.x) || std::isnan(f.x) || std::isnan(t.x)) return false;
+            if (!std::isfinite(r.x) || !std::isfinite(u.x) || !std::isfinite(f.x) || !std::isfinite(t.x)) return false;
             if (std::fabs(r.Length() - 1.0f) > 0.08f) return false;
             if (std::fabs(u.Length() - 1.0f) > 0.08f) return false;
             if (std::fabs(f.Length() - 1.0f) > 0.08f) return false;
-            if (u.z <= 0.02f) return false;
             if (std::fabs(r.Dot(u)) > 0.08f) return false;
-            if (std::fabs(r.Dot(f)) > 0.08f) return false;
             if (std::fabs(u.Dot(f)) > 0.08f) return false;
-            return t.Length() > 0.05f && std::fabs(t.x) < 5000.0f && std::fabs(t.y) < 5000.0f && std::fabs(t.z) < 1500.0f;
+            if (std::fabs(r.Dot(f)) > 0.08f) return false;
+            if (std::fabs(r.Cross(u).Dot(f)) < 0.90f) return false;
+            return t.Length() > 0.05f &&
+                std::fabs(t.x) < 5000.0f &&
+                std::fabs(t.y) < 5000.0f &&
+                std::fabs(t.z) < 1500.0f;
         }
 
         // ---------- Glow ----------
@@ -242,7 +286,6 @@ namespace InternalFeatures {
             if (!glowMgr) glowMgr = Root(0x5E99BE0);
             if (!glowMgr) glowMgr = Root(0x5E3F4E8);
             uintptr_t glowObj = glowMgr ? SafeReadPtr(glowMgr + Offsets::GlowBase) : 0;
-
             const uintptr_t backupOffs[7] = { 0x110, 0x114, 0x118, 0x11C, 0x130, 0x134, 0x138 };
 
             if (!g_Settings.glow.enabled) {
@@ -256,7 +299,6 @@ namespace InternalFeatures {
             }
 
             if (!glowObj) return;
-
             if (!g_HasGlowBackup || g_LastGlowAddr != glowObj) {
                 bool ok = true;
                 for (int i = 0; i < 7; ++i) {
@@ -273,17 +315,16 @@ namespace InternalFeatures {
             float r = g_Settings.glow.glowRed;
             float g = g_Settings.glow.glowGreen;
             float b = g_Settings.glow.glowBlue;
-
             if (g_Settings.glow.rainbowGlow) {
                 double tSec = static_cast<double>(GetTickCount64()) / 1000.0;
                 float hue = static_cast<float>(std::fmod(tSec * static_cast<double>(g_Settings.glow.rainbowSpeed), 1.0));
                 HsvToRgb(hue, 1.0f, 1.0f, r, g, b);
-                g_Settings.glow.glowRed = r;
-                g_Settings.glow.glowGreen = g;
-                g_Settings.glow.glowBlue = b;
             }
 
-            // HDR-versterking (* 4.0f) zodat de glow helder door muren heen zichtbaar is
+            g_ActiveGlowR = r;
+            g_ActiveGlowG = g;
+            g_ActiveGlowB = b;
+
             SafeWrite(glowObj + Offsets::GlowRed, r * 4.0f);
             SafeWrite(glowObj + Offsets::GlowGreen, g * 4.0f);
             SafeWrite(glowObj + Offsets::GlowBlue, b * 4.0f);
@@ -561,21 +602,19 @@ namespace InternalFeatures {
         int ReadEntityTeam(uintptr_t entity) {
             const uintptr_t repOffs[3] = { 0xA8, 0xC8, 0x88 };
             const uintptr_t byteOffs[3] = { 0x19E, 0x1A2, 0x192 };
-            const uintptr_t intOffs[3] = { 0x198, 0x190, 0x1A0 };
-
+            const uintptr_t intOffs[3] = { 0x198, 0x190, 0x140 };
             for (uintptr_t ro : repOffs) {
                 uintptr_t rep = SafeReadPtr(entity + ro);
                 if (!rep) continue;
-
                 for (uintptr_t bo : byteOffs) {
                     uint8_t teamByte = 0xFF;
-                    if (SafeRead(rep + bo, teamByte) && teamByte <= 10) {
+                    if (SafeRead(rep + bo, teamByte) && teamByte >= 2 && teamByte <= 4) {
                         return static_cast<int>(teamByte);
                     }
                 }
                 for (uintptr_t io : intOffs) {
                     int teamInt = -1;
-                    if (SafeRead(rep + io, teamInt) && teamInt >= 0 && teamInt <= 10) {
+                    if (SafeRead(rep + io, teamInt) && teamInt >= 2 && teamInt <= 4) {
                         return teamInt;
                     }
                 }
@@ -585,13 +624,13 @@ namespace InternalFeatures {
 
         std::string ReadEntityName(uintptr_t entity, int idx, bool isBot) {
             const uintptr_t repOffs[3] = { 0xA8, 0xC8, 0x88 };
+            const uintptr_t nameOffs[4] = { 0x108, 0x100, 0x188, 0x178 }; // 0x108 uit r6menu
             for (uintptr_t ro : repOffs) {
                 uintptr_t rep = SafeReadPtr(entity + ro);
                 if (!rep) continue;
-                uintptr_t namePtr = SafeReadPtr(rep + 0x1C0);
-                if (!namePtr) namePtr = SafeReadPtr(rep + 0x1B8);
-                if (!namePtr) namePtr = SafeReadPtr(rep + 0x178);
-                if (namePtr) {
+                for (uintptr_t no : nameOffs) {
+                    uintptr_t namePtr = SafeReadPtr(rep + no);
+                    if (!namePtr) continue;
                     std::string s = SafeReadAsciiString(namePtr, 24);
                     if (s.size() >= 2) return s;
                 }
@@ -599,6 +638,73 @@ namespace InternalFeatures {
             char buf[32];
             snprintf(buf, sizeof(buf), isBot ? "Terrorist #%d" : "Operator #%d", idx + 1);
             return std::string(buf);
+        }
+
+        bool CheckPawnVisible(uintptr_t entity, uintptr_t pawn) {
+            uintptr_t target = pawn ? pawn : entity;
+            if (!target) return true;
+
+            auto isValidSpottedObj = [](uintptr_t cand) -> bool {
+                if (!cand) return false;
+                uintptr_t vtable = SafeReadPtr(cand);
+                if (!vtable) return false;
+                uint8_t b532 = 0xFF, b534 = 0xFF, b530 = 0xFF;
+                if (!SafeRead(cand + 0x532, b532) || !SafeRead(cand + 0x534, b534)) return false;
+                if ((b532 != 0 && b532 != 1) || (b534 != 0 && b534 != 1)) return false;
+                if (SafeRead(cand + 0x530, b530) && b530 > 8) return false;
+                return true; // 0/0 (occluded) blijft geldig gecachet!
+                };
+
+            auto it = g_SpottedCompCache.find(target);
+            uintptr_t spotComp = (it != g_SpottedCompCache.end()) ? it->second : 0;
+            if (spotComp && !isValidSpottedObj(spotComp)) {
+                spotComp = 0;
+                g_SpottedCompCache.erase(target);
+            }
+
+            ULONGLONG now = GetTickCount64();
+            if (!spotComp) {
+                auto missIt = g_SpottedMissMs.find(target);
+                if (missIt != g_SpottedMissMs.end() && (now - missIt->second) < 500) {
+                    return true;
+                }
+                if (g_SpottedCompCache.size() > 128) g_SpottedCompCache.clear();
+                if (g_SpottedMissMs.size() > 128) g_SpottedMissMs.clear();
+
+                uintptr_t containers[3]{};
+                int numContainers = 0;
+                uintptr_t p18 = SafeReadPtr(target + Offsets::SpottedChain1);
+                if (p18) containers[numContainers++] = SafeReadPtr(p18 + Offsets::SpottedChain2);
+                containers[numContainers++] = SafeReadPtr(target + 0xD8);
+                if (entity && entity != target) {
+                    uintptr_t e18 = SafeReadPtr(entity + Offsets::SpottedChain1);
+                    if (e18) containers[numContainers++] = SafeReadPtr(e18 + Offsets::SpottedChain2);
+                }
+
+                for (int cIdx = 0; cIdx < numContainers && !spotComp; ++cIdx) {
+                    uintptr_t compList = containers[cIdx];
+                    if (!compList) continue;
+                    for (uintptr_t off = 0x0; off <= 0x120; off += 0x8) {
+                        uintptr_t cand = SafeReadPtr(compList + off);
+                        if (isValidSpottedObj(cand)) {
+                            spotComp = cand;
+                            g_SpottedCompCache[target] = spotComp;
+                            g_SpottedMissMs.erase(target);
+                            break;
+                        }
+                    }
+                }
+                if (!spotComp) {
+                    g_SpottedMissMs[target] = now;
+                    return true;
+                }
+            }
+
+            uint8_t vis = 0;
+            if (SafeRead(spotComp + 0x532, vis) && (vis == 0 || vis == 1)) {
+                return vis == 1;
+            }
+            return true;
         }
 
         // Herkent of een entity een Hostage is (via naam, neutraal team-ID 2, of hostage HP/eigenschappen)
@@ -625,72 +731,6 @@ namespace InternalFeatures {
             return false;
         }
 
-        // Betrouwbare Visibility / Spotted Check voor Aimbot & Triggerbot
-        bool CheckPawnVisible(uintptr_t entity, uintptr_t pawn) {
-            uintptr_t target = pawn ? pawn : entity;
-            if (!target) return true;
-
-            auto isValidSpottedObj = [&](uintptr_t cand) -> bool {
-                if (!cand) return false;
-                uintptr_t vtable = SafeReadPtr(cand);
-                if (!vtable) return false;
-
-                uint8_t b532 = 0xFF, b534 = 0xFF;
-                if (!SafeRead(cand + 0x532, b532) || !SafeRead(cand + 0x534, b534)) return false;
-                if ((b532 != 0 && b532 != 1) || (b534 != 0 && b534 != 1)) return false;
-
-                // Controleer of dit daadwerkelijk een actief Spotted/Outline component is (minstens één flag actief of geldige state)
-                uint8_t b530 = 0xFF;
-                if (SafeRead(cand + 0x530, b530) && b530 > 8) return false;
-                return (b532 == 1 || b534 == 1);
-                };
-
-            auto it = g_SpottedCompCache.find(target);
-            uintptr_t spotComp = (it != g_SpottedCompCache.end()) ? it->second : 0;
-
-            if (spotComp && !isValidSpottedObj(spotComp)) {
-                spotComp = 0;
-                g_SpottedCompCache.erase(target);
-            }
-
-            if (!spotComp) {
-                if (g_SpottedCompCache.size() > 128) g_SpottedCompCache.clear();
-
-                uintptr_t containers[3] = { 0, 0, 0 };
-                int numContainers = 0;
-
-                uintptr_t p18 = SafeReadPtr(target + Offsets::SpottedChain1);
-                if (p18) containers[numContainers++] = SafeReadPtr(p18 + Offsets::SpottedChain2);
-                containers[numContainers++] = SafeReadPtr(target + 0xD8);
-                if (entity && entity != target) {
-                    uintptr_t e18 = SafeReadPtr(entity + Offsets::SpottedChain1);
-                    if (e18) containers[numContainers++] = SafeReadPtr(e18 + Offsets::SpottedChain2);
-                }
-
-                for (int cIdx = 0; cIdx < numContainers && !spotComp; ++cIdx) {
-                    uintptr_t compList = containers[cIdx];
-                    if (!compList) continue;
-
-                    for (uintptr_t off = 0x0; off <= 0x120; off += 0x8) {
-                        uintptr_t cand = SafeReadPtr(compList + off);
-                        if (isValidSpottedObj(cand)) {
-                            spotComp = cand;
-                            g_SpottedCompCache[target] = spotComp;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (spotComp) {
-                uint8_t vis = 0;
-                if (SafeRead(spotComp + 0x532, vis) && (vis == 0 || vis == 1)) {
-                    return vis == 1;
-                }
-            }
-
-            return true;
-        }
 
         bool TryExtractValidatedSkeleton(uintptr_t skelPtr, const Vec3& groundPos, GameEntityInfo& outInfo) {
             if (!skelPtr) return false;
@@ -1540,6 +1580,110 @@ namespace InternalFeatures {
             { pelvis, lHip }, { lHip, lKn },    { lKn, lFt },
             { pelvis, rHip }, { rHip, rKn },    { rKn, rFt }
         };
-    }
+        static void BuildArticulatedLimbs(
+            GameEntityInfo & outInfo,
+            const Vec3 & spine,
+            bool hasEyeFront, const Vec3 & eyeFront,
+            bool hasWeaponGrip, const Vec3 & weaponGrip,
+            const CameraViewData * camHint)
+        {
+            Vec3 head = outInfo.headPos;
+            Vec3 neck = outInfo.neckPos;
+            Vec3 chest = outInfo.chestPos;
+            Vec3 pelvis = outInfo.pelvisPos;
+            Vec3 feet = outInfo.feetPos;
+
+            Vec3 bodyForward{ 0.0f, 0.0f, 0.0f };
+            bool hasValidForward = false;
+            bool hasValidWeaponHold = false;
+
+            if (hasWeaponGrip) {
+                float gripDist = weaponGrip.DistanceTo(chest);
+                if (gripDist >= 0.08f && gripDist <= 0.85f) {
+                    hasValidWeaponHold = true;
+                    Vec3 fwdHoriz{ weaponGrip.x - chest.x, weaponGrip.y - chest.y, 0.0f };
+                    if (fwdHoriz.LengthSq() > 0.002f) {
+                        bodyForward = fwdHoriz.Normalized();
+                        hasValidForward = true;
+                    }
+                }
+            }
+            if (!hasValidForward && hasEyeFront) {
+                Vec3 eyeHoriz{ eyeFront.x - head.x, eyeFront.y - head.y, 0.0f };
+                if (eyeHoriz.LengthSq() > 0.001f) {
+                    bodyForward = eyeHoriz.Normalized();
+                    hasValidForward = true;
+                }
+            }
+
+            Vec3 bodyRight{ 1.0f, 0.0f, 0.0f };
+            if (hasValidForward) {
+                bodyRight = { bodyForward.y, -bodyForward.x, 0.0f }; // Exact: F x (0,0,1)
+            }
+            else if (camHint && camHint->valid) {
+                Vec3 cr{ camHint->right.x, camHint->right.y, 0.0f };
+                if (cr.LengthSq() > 0.0001f) {
+                    bodyRight = cr.Normalized();
+                    bodyForward = { -bodyRight.y, bodyRight.x, 0.0f };
+                }
+            }
+
+            float standHeight = head.z - feet.z;
+            float pelvisHeight = pelvis.z - feet.z;
+            float heightRatio = std::clamp(standHeight / 1.52f, 0.45f, 1.15f);
+
+            Vec3 lSh = chest - bodyRight * 0.18f;
+            Vec3 rSh = chest + bodyRight * 0.18f;
+            Vec3 lEl{}, rEl{}, lHa{}, rHa{};
+
+            if (hasValidWeaponHold) {
+                lHa = weaponGrip + bodyForward * 0.09f;
+                rHa = weaponGrip - bodyForward * 0.06f;
+                lEl = Vec3::Lerp(lSh, lHa, 0.52f) - bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
+                rEl = Vec3::Lerp(rSh, rHa, 0.52f) + bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
+            }
+            else {
+                lEl = lSh - bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
+                rEl = rSh + bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
+                lHa = lEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
+                rHa = rEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
+            }
+
+            Vec3 lHip{}, rHip{}, lKn{}, rKn{}, lFt{}, rFt{};
+            if (standHeight < 0.68f) {
+                // Prone (liggend)
+                lHip = pelvis - bodyRight * 0.12f;
+                rHip = pelvis + bodyRight * 0.12f;
+                lKn = lHip - bodyForward * 0.42f;
+                rKn = rHip - bodyForward * 0.42f;
+                lFt = lKn - bodyForward * 0.42f;
+                rFt = rKn - bodyForward * 0.42f;
+            }
+            else {
+                float headCrouch = std::clamp((1.38f - standHeight) / 0.42f, 0.0f, 1.0f);
+                float pelvisCrouch = std::clamp((0.82f - pelvisHeight) / 0.26f, 0.0f, 1.0f);
+                float crouchFactor = std::max(headCrouch, pelvisCrouch);
+
+                float hipHalfW = 0.11f + 0.04f * crouchFactor;
+                float kneeOutW = 0.11f + 0.13f * crouchFactor;
+                float kneeFwd = 0.03f + 0.34f * crouchFactor;
+                float footBack = 0.12f * crouchFactor;
+
+                lHip = pelvis - bodyRight * hipHalfW;
+                rHip = pelvis + bodyRight * hipHalfW;
+                lFt = feet - bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
+                rFt = feet + bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
+                lKn = Vec3::Lerp(lHip, lFt, 0.50f) - bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
+                rKn = Vec3::Lerp(rHip, rFt, 0.50f) + bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
+            }
+
+            outInfo.skeletonSegments = {
+                { head, neck }, { neck, chest }, { chest, spine }, { spine, pelvis },
+                { chest, lSh }, { lSh, lEl }, { lEl, lHa },
+                { chest, rSh }, { rSh, rEl }, { rEl, rHa },
+                { pelvis, lHip }, { lHip, lKn }, { lKn, lFt },
+                { pelvis, rHip }, { rHip, rKn }, { rKn, rFt }
+            };
+        }
 
 } // namespace InternalFeatures

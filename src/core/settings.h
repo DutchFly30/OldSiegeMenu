@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 #include <vector>
-#include <Windows.h>
+#include <windows.h>
 #include "math_types.h"
 
 enum class HotkeyMode : int {
@@ -33,10 +33,9 @@ struct AimbotSettings {
     HotkeyBind aimKey{ "Aimbot Activation", VK_RBUTTON, HotkeyMode::Hold };
     float fov = 45.0f;
     float smoothness = 6.5f;
-    int aimBone = 0; // 0=Head, 1=Neck, 2=Chest
-    int targetPriority = 0; // 0=Closest to Crosshair, 1=Lowest Distance, 2=Lowest Health
-    int teamSelection = 0;  // 0=Enemies Only, 1=Friendlies Only, 2=All Players
-    bool ignoreTeammates = true;
+    int aimBone = 0;           // 0=Head, 1=Neck, 2=Chest
+    int targetPriority = 0;    // 0=Closest to Crosshair, 1=Lowest Distance, 2=Lowest Health
+    int teamSelection = 0;     // 0=Enemies Only, 1=Friendlies Only, 2=All Players
     bool ignoreHostage = true;
     bool visibilityCheck = true;
     float maxTargetDistance = 150.0f;
@@ -55,13 +54,10 @@ struct SilentAimSettings {
     float fov = 25.0f;
     float maxDistance = 120.0f;
     int boneSelection = 0;
-    int teamFilter = 0;
-    bool ignoreTeammates = true;
+    int teamFilter = 0;        // 0=Enemies Only, 1=Friendlies Only, 2=All Players
     bool ignoreHostage = true;
     bool visibilityFilter = true;
     bool autoFire = false;
-
-    // Internal-only Anti-Aim / Spinbot
     bool spinbotEnabled = false;
     float spinSpeed = 720.0f;
     float pitchAngle = 89.0f;
@@ -87,7 +83,6 @@ struct EspSettings {
     float skeletonThickness = 1.2f;
     float maxEspDistance = 200.0f;
     float espFontSize = 13.0f;
-
     Vec4Color boxColor{ 217, 38, 56, 255 };
     Vec4Color cornerBoxColor{ 255, 80, 95, 255 };
     Vec4Color skeletonColor{ 242, 244, 248, 230 };
@@ -119,8 +114,7 @@ struct TriggerbotSettings {
     HotkeyBind activationKey{ "Triggerbot Activation", VK_LMENU, HotkeyMode::Hold };
     int reactionDelayMs = 45;
     float maxDistance = 100.0f;
-    int teamFilter = 0;
-    bool ignoreTeammates = true;
+    int teamFilter = 0;        // 0=Enemies Only, 1=Friendlies Only, 2=All Players
     bool ignoreHostage = true;
     bool visibilityFilter = true;
 };
@@ -135,7 +129,6 @@ struct UtilityEspSettings {
     bool utilityLabels = true;
     bool debugGadgetScan = false;
     float utilityDistance = 75.0f;
-
     Vec4Color grenadeColor{ 255, 87, 34, 255 };
     Vec4Color smokeColor{ 176, 190, 197, 230 };
     Vec4Color flashbangColor{ 255, 235, 59, 255 };
@@ -146,7 +139,7 @@ struct UtilityEspSettings {
 struct CameraSettings {
     float cameraFov = 90.0f;
     bool customWeaponFov = false;
-    float weaponFovScale = 1.0f; // 1.00x = standaard, hoger = gun verder naar voren
+    float weaponFovScale = 1.0f;
 };
 
 struct GlowSettings {

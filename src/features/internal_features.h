@@ -53,45 +53,21 @@ struct InternalDiagnostics {
     int entityCount = 0;
     int skeletonCount = 0;
     int gadgetCount = 0;
+    int localTeam = -1;
 };
 
 namespace InternalFeatures {
     void Initialize();
     void Tick(float screenW, float screenH);
+
     CameraViewData ReadLiveRenderCamera(float screenW = 1920.0f, float screenH = 1080.0f);
-    std::vector<GameEntityInfo> GetEntities();
+    std::vector<GameEntityInfo> GetEntities(const CameraViewData* camHint = nullptr);
     std::vector<GameGadgetInfo> GetGadgets();
+
+    const CameraViewData& GetCachedCamera();
+    const std::vector<GameEntityInfo>& GetCachedEntities();
+    const std::vector<GameGadgetInfo>& GetCachedGadgets();
+
+    void GetActiveGlowColor(float& outR, float& outG, float& outB);
     InternalDiagnostics GetDiagnostics();
-}
-
-// In internal_features.h toevoegen:
-const CameraViewData& GetCachedCamera();
-const std::vector<GameEntityInfo>& GetCachedEntities();
-const std::vector<GameGadgetInfo>& GetCachedGadgets();
-
-// In internal_features.cpp (in namespace {}):
-CameraViewData g_FrameCam{};
-std::vector<GameEntityInfo> g_FrameEntities;
-std::vector<GameGadgetInfo> g_FrameGadgets;
-ULONGLONG g_LastGadgetScanMs = 0;
-
-void Tick(float screenW, float screenH) {
-    Initialize();
-    UpdateGlow();
-    UpdateFov();
-
-    g_FrameCam = ReadLiveRenderCamera(screenW, screenH);
-    RefreshLocalPlayer(g_FrameCam.valid ? &g_FrameCam.translation : nullptr);
-
-    g_FrameEntities = GetEntities();
-
-    ULONGLONG now = GetTickCount64();
-    if (now - g_LastGadgetScanMs >= 60) {
-        g_LastGadgetScanMs = now;
-        g_FrameGadgets = GetGadgets();
-    }
-
-    RunAimbot(g_FrameCam, g_FrameEntities, screenW, screenH);
-    RunTriggerbot(g_FrameCam, g_FrameEntities, screenW, screenH);
-    RunSilentAimAndAntiAim(g_FrameCam, g_FrameEntities, screenW, screenH);
 }

@@ -227,7 +227,7 @@ namespace Offsets {
                         if (IsValidPtr(existingPtr)) {
                             entry.hexValue = targetVar;
                             entry.status = "Dumper Verified";
-                            SignaturesMatchedCount++;
+                            SignaturesMatchedCount++; // Vóór return!
                             return;
                         }
                     }
