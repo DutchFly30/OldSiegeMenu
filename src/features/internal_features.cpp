@@ -52,7 +52,7 @@ namespace InternalFeatures {
         uintptr_t g_LastTriggerTarget = 0;
         float g_SpinYaw = 0.0f;
 
-        // Frame snapshot cache (voorkomt dubbele reads in RenderBackgroundVisuals)
+        // Frame snapshot cache
         CameraViewData g_FrameCam{};
         std::vector<GameEntityInfo> g_FrameEntities;
         std::vector<GameGadgetInfo> g_FrameGadgets;
@@ -66,7 +66,7 @@ namespace InternalFeatures {
         // Spotted negative lookup cooldown
         std::unordered_map<uintptr_t, ULONGLONG> g_SpottedMissMs;
 
-        // Entity metadata cache (scheelt tientallen reads per entity per frame)
+        // Entity metadata cache
         struct EntityMetaCacheEntry {
             ULONGLONG lastRefreshMs = 0;
             int teamId = -1;
@@ -77,7 +77,6 @@ namespace InternalFeatures {
         // Diagnostics
         InternalDiagnostics g_Diag{};
 
-        // Voorbeeld van een snelle page-cache in InternalFeatures (leeg deze aan het begin van Tick())
         struct PageAccessCache {
             ULONGLONG tickMs = 0;
             std::unordered_map<uintptr_t, bool> readablePages;
@@ -95,7 +94,7 @@ namespace InternalFeatures {
         inline PageAccessCache g_PageCache;
 
         bool IsReadableAddressFast(uintptr_t addr, size_t size) {
-            if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL || size == 0) return false;
+            if (addr < 0x10000ULL || size == 0 || addr >(0x7FFFFFFFFFFFULL - size)) return false;
             g_PageCache.BeginFrame(GetTickCount64());
 
             constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(0xFFF);
@@ -140,12 +139,13 @@ namespace InternalFeatures {
             return (addr + size) <= regionEnd;
         }
 
-        // src/features/internal_features.cpp
         template <typename T>
-        bool SafeRead(uintptr_t addr, T& out) {
-            if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL) return false;
+        bool SafeRead(uintptr_t address, T& out) {
+            if (address < 0x10000ULL || address >(0x7FFFFFFFFFFFULL - sizeof(T))) {
+                return false;
+            }
             __try {
-                out = *reinterpret_cast<const T*>(addr);
+                out = *reinterpret_cast<const T*>(address);
                 return true;
             }
             __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -154,22 +154,15 @@ namespace InternalFeatures {
         }
 
         template <typename T>
-        bool SafeRead(uintptr_t addr, T& out) {
-            if (addr < 0x10000ULL || addr >(0x7FFFFFFFFFFFULL - sizeof(T))) return false;
-            __try {
-                out = *reinterpret_cast<const T*>(addr);
-                return true;
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER) {
+        bool SafeWrite(uintptr_t address, const T& value) {
+            if (address < 0x10000ULL || address >(0x7FFFFFFFFFFFULL - sizeof(T))) {
                 return false;
             }
-        }
-
-        template <typename T>
-        bool SafeWrite(uintptr_t addr, const T& val) {
-            if (addr < 0x10000ULL || addr >(0x7FFFFFFFFFFFULL - sizeof(T))) return false;
+            if (!IsWritableAddress(address, sizeof(T))) {
+                return false;
+            }
             __try {
-                *reinterpret_cast<T*>(addr) = val;
+                *reinterpret_cast<T*>(address) = value;
                 return true;
             }
             __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -212,7 +205,6 @@ namespace InternalFeatures {
             if (!SafeRead(addr, val)) return 0;
             return Offsets::IsValidPtr(val) ? val : 0;
         }
-
 
         std::string ToLowerAscii(const std::string& in) {
             std::string out = in;
@@ -375,7 +367,6 @@ namespace InternalFeatures {
             float worldFov = g_Settings.camera.cameraFov;
             if (worldFov < 55.0f || worldFov > 150.0f) return;
 
-            // 1. Schrijf naar SettingsManager + FovSetting (0x458) met alle bekende fallback RVAs
             uintptr_t sm = Root(Offsets::SettingsManager);
             if (!sm) sm = Root(0x5E3D6E8);
             if (!sm) sm = Root(0x51DEE68);
@@ -385,7 +376,6 @@ namespace InternalFeatures {
                 SafeWrite(sm + Offsets::FovSetting, worldFov);
             }
 
-            // 2. Schrijf live Camera FOV (0x38) & Viewmodel / Gun Forward FOV (0x3C) naar FovManager
             uintptr_t live = ResolveLiveFovBase();
             if (live != 0) {
                 bool isAds = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
@@ -400,7 +390,6 @@ namespace InternalFeatures {
                     g_HipfireScale38 = desiredScale;
                 }
 
-                // Gun naar voren zetten (Viewmodel FOV op offset 0x3C)
                 float curWeapon = 0.0f;
                 if (SafeRead(live + Offsets::FovWeaponScale, curWeapon) && curWeapon >= 0.35f && curWeapon <= 2.25f) {
                     if (!g_HasWeaponFovBackup) {
@@ -526,7 +515,6 @@ namespace InternalFeatures {
             g_CachedLocalEnt = 0;
             g_CachedLocalPawn = 0;
 
-            // 1. Primaire methode via GameProfile
             const uintptr_t profRvas[3] = { Offsets::GameProfile, 0x51B87B0, 0x5212338 };
             for (uintptr_t rva : profRvas) {
                 uintptr_t gp = Root(rva);
@@ -543,7 +531,6 @@ namespace InternalFeatures {
                 }
             }
 
-            // 2. Fallback via camera-positie (vind de entity die exact op de speler-camera staat)
             if (camPosHint && IsValidPos(*camPosHint)) {
                 uintptr_t gameMgr = Root(Offsets::GameManager);
                 if (!gameMgr) gameMgr = Root(0x51CB748);
@@ -624,7 +611,7 @@ namespace InternalFeatures {
 
         std::string ReadEntityName(uintptr_t entity, int idx, bool isBot) {
             const uintptr_t repOffs[3] = { 0xA8, 0xC8, 0x88 };
-            const uintptr_t nameOffs[4] = { 0x108, 0x100, 0x188, 0x178 }; // 0x108 uit r6menu
+            const uintptr_t nameOffs[4] = { 0x108, 0x100, 0x188, 0x178 };
             for (uintptr_t ro : repOffs) {
                 uintptr_t rep = SafeReadPtr(entity + ro);
                 if (!rep) continue;
@@ -652,7 +639,7 @@ namespace InternalFeatures {
                 if (!SafeRead(cand + 0x532, b532) || !SafeRead(cand + 0x534, b534)) return false;
                 if ((b532 != 0 && b532 != 1) || (b534 != 0 && b534 != 1)) return false;
                 if (SafeRead(cand + 0x530, b530) && b530 > 8) return false;
-                return true; // 0/0 (occluded) blijft geldig gecachet!
+                return true;
                 };
 
             auto it = g_SpottedCompCache.find(target);
@@ -707,7 +694,6 @@ namespace InternalFeatures {
             return true;
         }
 
-        // Herkent of een entity een Hostage is (via naam, neutraal team-ID 2, of hostage HP/eigenschappen)
         bool DetectHostageEntity(const GameEntityInfo& info, int localTeam) {
             std::string lowName = ToLowerAscii(info.name);
             std::string lowOp = ToLowerAscii(info.operatorName);
@@ -718,12 +704,10 @@ namespace InternalFeatures {
                 return true;
             }
 
-            // In R6 Siege zijn Attackers team 3, Defenders team 4 en Hostage/Neutral team 2
             if (info.teamId == 2 && (localTeam == 3 || localTeam == 4)) {
                 return true;
             }
 
-            // Hostages in T-Hunt/Situations hebben vaak 200 HP of geen AI-bot skeleton
             if (info.isBot && info.health >= 175 && info.health <= 250) {
                 return true;
             }
@@ -731,8 +715,116 @@ namespace InternalFeatures {
             return false;
         }
 
+        void BuildArticulatedLimbs(
+            GameEntityInfo& outInfo,
+            const Vec3& spine,
+            bool hasEyeFront, const Vec3& eyeFront,
+            bool hasWeaponGrip, const Vec3& weaponGrip,
+            const CameraViewData* camHint)
+        {
+            Vec3 head = outInfo.headPos;
+            Vec3 neck = outInfo.neckPos;
+            Vec3 chest = outInfo.chestPos;
+            Vec3 pelvis = outInfo.pelvisPos;
+            Vec3 feet = outInfo.feetPos;
 
-        bool TryExtractValidatedSkeleton(uintptr_t skelPtr, const Vec3& groundPos, GameEntityInfo& outInfo) {
+            Vec3 bodyForward{ 0.0f, 0.0f, 0.0f };
+            bool hasValidForward = false;
+            bool hasValidWeaponHold = false;
+
+            if (hasWeaponGrip) {
+                float gripDist = weaponGrip.DistanceTo(chest);
+                if (gripDist >= 0.08f && gripDist <= 0.85f) {
+                    hasValidWeaponHold = true;
+                    Vec3 fwdHoriz{ weaponGrip.x - chest.x, weaponGrip.y - chest.y, 0.0f };
+                    if (fwdHoriz.LengthSq() > 0.002f) {
+                        bodyForward = fwdHoriz.Normalized();
+                        hasValidForward = true;
+                    }
+                }
+            }
+            if (!hasValidForward && hasEyeFront) {
+                Vec3 eyeHoriz{ eyeFront.x - head.x, eyeFront.y - head.y, 0.0f };
+                if (eyeHoriz.LengthSq() > 0.001f) {
+                    bodyForward = eyeHoriz.Normalized();
+                    hasValidForward = true;
+                }
+            }
+
+            Vec3 bodyRight{ 1.0f, 0.0f, 0.0f };
+            if (hasValidForward) {
+                bodyRight = { bodyForward.y, -bodyForward.x, 0.0f }; // Exact: F x (0,0,1)
+            }
+            else if (camHint && camHint->valid) {
+                Vec3 cr{ camHint->right.x, camHint->right.y, 0.0f };
+                if (cr.LengthSq() > 0.0001f) {
+                    bodyRight = cr.Normalized();
+                }
+                bodyForward = { -bodyRight.y, bodyRight.x, 0.0f };
+            }
+            else {
+                bodyForward = { 0.0f, 1.0f, 0.0f };
+            }
+
+            float standHeight = head.z - feet.z;
+            float pelvisHeight = pelvis.z - feet.z;
+            float heightRatio = std::clamp(standHeight / 1.52f, 0.45f, 1.15f);
+
+            Vec3 lSh = chest - bodyRight * 0.18f;
+            Vec3 rSh = chest + bodyRight * 0.18f;
+            Vec3 lEl{}, rEl{}, lHa{}, rHa{};
+
+            if (hasValidWeaponHold) {
+                lHa = weaponGrip + bodyForward * 0.09f;
+                rHa = weaponGrip - bodyForward * 0.06f;
+                lEl = Vec3::Lerp(lSh, lHa, 0.52f) - bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
+                rEl = Vec3::Lerp(rSh, rHa, 0.52f) + bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
+            }
+            else {
+                lEl = lSh - bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
+                rEl = rSh + bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
+                lHa = lEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
+                rHa = rEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
+            }
+
+            Vec3 lHip{}, rHip{}, lKn{}, rKn{}, lFt{}, rFt{};
+            if (standHeight < 0.68f) {
+                // Prone (liggend)
+                lHip = pelvis - bodyRight * 0.12f;
+                rHip = pelvis + bodyRight * 0.12f;
+                lKn = lHip - bodyForward * 0.42f;
+                rKn = rHip - bodyForward * 0.42f;
+                lFt = lKn - bodyForward * 0.42f;
+                rFt = rKn - bodyForward * 0.42f;
+            }
+            else {
+                float headCrouch = std::clamp((1.38f - standHeight) / 0.42f, 0.0f, 1.0f);
+                float pelvisCrouch = std::clamp((0.82f - pelvisHeight) / 0.26f, 0.0f, 1.0f);
+                float crouchFactor = std::max(headCrouch, pelvisCrouch);
+
+                float hipHalfW = 0.11f + 0.04f * crouchFactor;
+                float kneeOutW = 0.11f + 0.13f * crouchFactor;
+                float kneeFwd = 0.03f + 0.34f * crouchFactor;
+                float footBack = 0.12f * crouchFactor;
+
+                lHip = pelvis - bodyRight * hipHalfW;
+                rHip = pelvis + bodyRight * hipHalfW;
+                lFt = feet - bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
+                rFt = feet + bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
+                lKn = Vec3::Lerp(lHip, lFt, 0.50f) - bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
+                rKn = Vec3::Lerp(rHip, rFt, 0.50f) + bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
+            }
+
+            outInfo.skeletonSegments = {
+                { head, neck },   { neck, chest },  { chest, spine }, { spine, pelvis },
+                { chest, lSh },   { lSh, lEl },     { lEl, lHa },
+                { chest, rSh },   { rSh, rEl },     { rEl, rHa },
+                { pelvis, lHip }, { lHip, lKn },    { lKn, lFt },
+                { pelvis, rHip }, { rHip, rKn },    { rKn, rFt }
+            };
+        }
+
+        bool TryExtractValidatedSkeleton(uintptr_t skelPtr, const Vec3& groundPos, GameEntityInfo& outInfo, const CameraViewData* camHint = nullptr) {
             if (!skelPtr) return false;
 
             static uint8_t skelBuf[0x1100];
@@ -753,12 +845,12 @@ namespace InternalFeatures {
                 size_t feet;
             };
 
+            // 0x6A0 is weaponGrip, daarom verwijderd als head-kandidaat
             constexpr BoneLayout layouts[] = {
                 { 0xF40, 0xFC0, 0xF80, 0xF60, 0xFA0, 0xFD0 },
                 { 0x660, 0x6B0, 0x690, 0x680, 0x6D0, 0x700 },
                 { 0x660, 0x6B0, 0x690, 0x680, 0x6D0, 0x6C0 },
-                { 0x670, 0x680, 0x690, 0x6B0, 0x6D0, 0x700 },
-                { 0x6A0, 0x6B0, 0x6C0, 0x6D0, 0x6E0, 0x700 }
+                { 0x670, 0x680, 0x690, 0x6B0, 0x6D0, 0x700 }
             };
 
             for (const auto& L : layouts) {
@@ -787,31 +879,16 @@ namespace InternalFeatures {
                 outInfo.pelvisPos = bPelvis;
                 outInfo.feetPos = bFeet;
 
-                Vec3 lShoulder = bChest + Vec3{ -0.18f, 0.0f, -0.04f };
-                Vec3 rShoulder = bChest + Vec3{ 0.18f, 0.0f, -0.04f };
-                Vec3 lHip = bPelvis + Vec3{ -0.11f, 0.0f, 0.0f };
-                Vec3 rHip = bPelvis + Vec3{ 0.11f, 0.0f, 0.0f };
-                Vec3 lFoot = bFeet + Vec3{ -0.11f, 0.0f, 0.0f };
-                Vec3 rFoot = bFeet + Vec3{ 0.11f, 0.0f, 0.0f };
-
-                outInfo.skeletonSegments = {
-                    { bHead, bNeck },
-                    { bNeck, bChest },
-                    { bChest, bSpine },
-                    { bSpine, bPelvis },
-                    { bChest, lShoulder },
-                    { bChest, rShoulder },
-                    { bPelvis, lHip },
-                    { bPelvis, rHip },
-                    { lHip, lFoot },
-                    { rHip, rFoot }
-                };
+                Vec3 eyeFront{}, weaponGrip{};
+                bool hasEyeFront = readBone(0x670, eyeFront);
+                bool hasWeaponGrip = readBone(0x6A0, weaponGrip);
+                BuildArticulatedLimbs(outInfo, bSpine, hasEyeFront, eyeFront, hasWeaponGrip, weaponGrip, camHint);
                 return true;
             }
             return false;
         }
 
-        bool ResolveValidatedSkeleton(uintptr_t entity, uintptr_t pawn, const Vec3& groundPos, GameEntityInfo& outInfo) {
+        bool ResolveValidatedSkeleton(uintptr_t entity, uintptr_t pawn, const Vec3& groundPos, GameEntityInfo& outInfo, const CameraViewData* camHint = nullptr) {
             uintptr_t candidates[5]{};
             int count = 0;
 
@@ -841,7 +918,7 @@ namespace InternalFeatures {
             }
 
             for (int i = 0; i < count; ++i) {
-                if (TryExtractValidatedSkeleton(candidates[i], groundPos, outInfo)) {
+                if (TryExtractValidatedSkeleton(candidates[i], groundPos, outInfo, camHint)) {
                     return true;
                 }
             }
@@ -904,11 +981,10 @@ namespace InternalFeatures {
         }
 
         bool PassesAimbotFilter(const GameEntityInfo& ent) {
-            // Vervang in PassesAimbotFilter (en zelfde patroon in Triggerbot & Silent Aim):
             if (ent.health <= 0) return false;
             if (g_Settings.aimbot.ignoreHostage && ent.isHostage) return false;
-            if (g_Settings.aimbot.teamSelection == 0 && ent.isFriendly) return false;  // Enemies Only
-            if (g_Settings.aimbot.teamSelection == 1 && !ent.isFriendly) return false; // Friendlies Only
+            if (g_Settings.aimbot.teamSelection == 0 && ent.isFriendly) return false;
+            if (g_Settings.aimbot.teamSelection == 1 && !ent.isFriendly) return false;
             if (g_Settings.aimbot.visibilityCheck && !ent.isVisible) return false;
             return true;
         }
@@ -929,7 +1005,6 @@ namespace InternalFeatures {
             uintptr_t bestEntity = 0;
             bool foundTarget = false;
 
-            // 1. Probeer vast te blijven houden op het huidige vergrendelde doelwit
             if (g_LockedAimTarget != 0) {
                 for (const auto& ent : entities) {
                     if (ent.entityAddress != g_LockedAimTarget) continue;
@@ -950,7 +1025,6 @@ namespace InternalFeatures {
                 }
             }
 
-            // 2. Zoek nieuw doelwit binnen de FOV-cirkel als er nog geen lock is
             if (!foundTarget) {
                 g_LockedAimTarget = 0;
                 for (const auto& ent : entities) {
@@ -1041,7 +1115,6 @@ namespace InternalFeatures {
             for (const auto& ent : entities) {
                 if (ent.health <= 0) continue;
                 if (g_Settings.triggerbot.ignoreHostage && ent.isHostage) continue;
-                if (g_Settings.triggerbot.ignoreTeammates && ent.isFriendly) continue;
                 if (g_Settings.triggerbot.teamFilter == 0 && ent.isFriendly) continue;
                 if (g_Settings.triggerbot.teamFilter == 1 && !ent.isFriendly) continue;
                 if (g_Settings.triggerbot.visibilityFilter && !ent.isVisible) continue;
@@ -1121,7 +1194,6 @@ namespace InternalFeatures {
             for (const auto& ent : entities) {
                 if (ent.health <= 0) continue;
                 if (g_Settings.silentAim.ignoreHostage && ent.isHostage) continue;
-                if (g_Settings.silentAim.ignoreTeammates && ent.isFriendly) continue;
                 if (g_Settings.silentAim.teamFilter == 0 && ent.isFriendly) continue;
                 if (g_Settings.silentAim.teamFilter == 1 && !ent.isFriendly) continue;
                 if (g_Settings.silentAim.visibilityFilter && !ent.isVisible) continue;
@@ -1166,9 +1238,10 @@ namespace InternalFeatures {
         UpdateFov();
 
         CameraViewData cam = ReadLiveRenderCamera(screenW, screenH);
+        g_FrameCam = cam;
         RefreshLocalPlayer(cam.valid ? &cam.translation : nullptr);
 
-        auto entities = GetEntities();
+        auto entities = GetEntities(cam.valid ? &cam : nullptr);
         RunAimbot(cam, entities, screenW, screenH);
         RunTriggerbot(cam, entities, screenW, screenH);
         RunSilentAimAndAntiAim(cam, entities, screenW, screenH);
@@ -1296,7 +1369,7 @@ namespace InternalFeatures {
         return out;
     }
 
-    std::vector<GameEntityInfo> GetEntities() {
+    std::vector<GameEntityInfo> GetEntities(const CameraViewData* camHint) {
         std::vector<GameEntityInfo> result;
 
         uintptr_t gameMgr = Root(Offsets::GameManager);
@@ -1321,6 +1394,9 @@ namespace InternalFeatures {
         int localTeam = (g_CachedLocalEnt != 0) ? ReadEntityTeam(g_CachedLocalEnt) : -1;
         std::unordered_set<uintptr_t> seenEntities;
         int skelCount = 0;
+        const CameraViewData* activeCam = (camHint && camHint->valid)
+            ? camHint
+            : (g_FrameCam.valid ? &g_FrameCam : nullptr);
 
         for (int i = 0; i < count; ++i) {
             uintptr_t e = SafeReadPtr(listPtr + static_cast<size_t>(i) * sizeof(uintptr_t));
@@ -1367,7 +1443,7 @@ namespace InternalFeatures {
 
             info.isVisible = CheckPawnVisible(e, pawn);
 
-            info.hasRealSkeleton = ResolveValidatedSkeleton(e, pawn, groundPos, info);
+            info.hasRealSkeleton = ResolveValidatedSkeleton(e, pawn, groundPos, info, activeCam);
             if (!info.hasRealSkeleton && !IsValidPos(groundPos)) {
                 continue;
             }
@@ -1467,223 +1543,5 @@ namespace InternalFeatures {
     InternalDiagnostics GetDiagnostics() {
         return g_Diag;
     }
-
-    // Vervang in internal_features.cpp:
-// 1. Verwijder layout { 0x6A0, ... } als head-kandidaat (0x6A0 is weaponGrip!).
-// 2. Lees na het vinden van head/neck/chest/spine/pelvis/feet ook eyeFront (0x670) & weaponGrip (0x6A0).
-
-    static void BuildArticulatedLimbs(
-        GameEntityInfo& outInfo,
-        const Vec3& spine,
-        bool hasEyeFront, const Vec3& eyeFront,
-        bool hasWeaponGrip, const Vec3& weaponGrip,
-        const CameraViewData* camHint)
-    {
-        Vec3 head = outInfo.headPos;
-        Vec3 neck = outInfo.neckPos;
-        Vec3 chest = outInfo.chestPos;
-        Vec3 pelvis = outInfo.pelvisPos;
-        Vec3 feet = outInfo.feetPos;
-
-        Vec3 bodyForward{ 0.0f, 0.0f, 0.0f };
-        bool hasValidForward = false;
-        bool hasValidWeaponHold = false;
-
-        if (hasWeaponGrip) {
-            float gripDist = weaponGrip.DistanceTo(chest);
-            if (gripDist >= 0.08f && gripDist <= 0.85f) {
-                hasValidWeaponHold = true;
-            }
-            Vec3 fwdHoriz{ weaponGrip.x - chest.x, weaponGrip.y - chest.y, 0.0f };
-            if (fwdHoriz.LengthSq() > 0.002f) {
-                bodyForward = fwdHoriz.Normalized();
-                hasValidForward = true;
-            }
-        }
-
-        if (!hasValidForward && hasEyeFront) {
-            Vec3 eyeHoriz{ eyeFront.x - head.x, eyeFront.y - head.y, 0.0f };
-            if (eyeHoriz.LengthSq() > 0.001f) {
-                bodyForward = eyeHoriz.Normalized();
-                hasValidForward = true;
-            }
-        }
-
-        Vec3 bodyRight{ 1.0f, 0.0f, 0.0f };
-        if (hasValidForward) {
-            bodyRight = { bodyForward.y, -bodyForward.x, 0.0f };
-        }
-        else {
-            if (camHint && camHint->valid) {
-                Vec3 cr{ camHint->right.x, camHint->right.y, 0.0f };
-                if (cr.LengthSq() > 0.0001f) bodyRight = cr.Normalized();
-            }
-            bodyForward = { -bodyRight.y, bodyRight.x, 0.0f };
-        }
-
-        float standHeight = head.z - feet.z;
-        float pelvisHeight = pelvis.z - feet.z;
-        float heightRatio = std::clamp(standHeight / 1.52f, 0.45f, 1.15f);
-
-        // Schouders, ellebogen & handen
-        Vec3 lSh = chest - bodyRight * 0.18f;
-        Vec3 rSh = chest + bodyRight * 0.18f;
-        Vec3 lEl{}, rEl{}, lHa{}, rHa{};
-
-        if (hasValidWeaponHold) {
-            lHa = weaponGrip + bodyForward * 0.09f;
-            rHa = weaponGrip - bodyForward * 0.06f;
-            lEl = Vec3::Lerp(lSh, lHa, 0.52f) - bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
-            rEl = Vec3::Lerp(rSh, rHa, 0.52f) + bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
-        }
-        else {
-            lEl = lSh - bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
-            rEl = rSh + bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
-            lHa = lEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
-            rHa = rEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
-        }
-
-        // Heupen, knieën & voeten (met prone- en crouch-houding)
-        Vec3 lHip{}, rHip{}, lKn{}, rKn{}, lFt{}, rFt{};
-        if (standHeight < 0.68f) {
-            // Prone (liggend)
-            lHip = pelvis - bodyRight * 0.12f;
-            rHip = pelvis + bodyRight * 0.12f;
-            lKn = lHip - bodyForward * 0.42f;
-            rKn = rHip - bodyForward * 0.42f;
-            lFt = lKn - bodyForward * 0.42f;
-            rFt = rKn - bodyForward * 0.42f;
-        }
-        else {
-            float headCrouch = std::clamp((1.38f - standHeight) / 0.42f, 0.0f, 1.0f);
-            float pelvisCrouch = std::clamp((0.82f - pelvisHeight) / 0.26f, 0.0f, 1.0f);
-            float crouchFactor = std::max(headCrouch, pelvisCrouch);
-
-            float hipHalfW = 0.11f + 0.04f * crouchFactor;
-            float kneeOutW = 0.11f + 0.13f * crouchFactor;
-            float kneeFwd = 0.03f + 0.34f * crouchFactor;
-            float footBack = 0.12f * crouchFactor;
-
-            lHip = pelvis - bodyRight * hipHalfW;
-            rHip = pelvis + bodyRight * hipHalfW;
-            lFt = feet - bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
-            rFt = feet + bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
-
-            lKn = Vec3::Lerp(lHip, lFt, 0.50f) - bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
-            rKn = Vec3::Lerp(rHip, rFt, 0.50f) + bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
-        }
-
-        outInfo.skeletonSegments = {
-            { head, neck },   { neck, chest },  { chest, spine }, { spine, pelvis },
-            { chest, lSh },   { lSh, lEl },     { lEl, lHa },
-            { chest, rSh },   { rSh, rEl },     { rEl, rHa },
-            { pelvis, lHip }, { lHip, lKn },    { lKn, lFt },
-            { pelvis, rHip }, { rHip, rKn },    { rKn, rFt }
-        };
-        static void BuildArticulatedLimbs(
-            GameEntityInfo & outInfo,
-            const Vec3 & spine,
-            bool hasEyeFront, const Vec3 & eyeFront,
-            bool hasWeaponGrip, const Vec3 & weaponGrip,
-            const CameraViewData * camHint)
-        {
-            Vec3 head = outInfo.headPos;
-            Vec3 neck = outInfo.neckPos;
-            Vec3 chest = outInfo.chestPos;
-            Vec3 pelvis = outInfo.pelvisPos;
-            Vec3 feet = outInfo.feetPos;
-
-            Vec3 bodyForward{ 0.0f, 0.0f, 0.0f };
-            bool hasValidForward = false;
-            bool hasValidWeaponHold = false;
-
-            if (hasWeaponGrip) {
-                float gripDist = weaponGrip.DistanceTo(chest);
-                if (gripDist >= 0.08f && gripDist <= 0.85f) {
-                    hasValidWeaponHold = true;
-                    Vec3 fwdHoriz{ weaponGrip.x - chest.x, weaponGrip.y - chest.y, 0.0f };
-                    if (fwdHoriz.LengthSq() > 0.002f) {
-                        bodyForward = fwdHoriz.Normalized();
-                        hasValidForward = true;
-                    }
-                }
-            }
-            if (!hasValidForward && hasEyeFront) {
-                Vec3 eyeHoriz{ eyeFront.x - head.x, eyeFront.y - head.y, 0.0f };
-                if (eyeHoriz.LengthSq() > 0.001f) {
-                    bodyForward = eyeHoriz.Normalized();
-                    hasValidForward = true;
-                }
-            }
-
-            Vec3 bodyRight{ 1.0f, 0.0f, 0.0f };
-            if (hasValidForward) {
-                bodyRight = { bodyForward.y, -bodyForward.x, 0.0f }; // Exact: F x (0,0,1)
-            }
-            else if (camHint && camHint->valid) {
-                Vec3 cr{ camHint->right.x, camHint->right.y, 0.0f };
-                if (cr.LengthSq() > 0.0001f) {
-                    bodyRight = cr.Normalized();
-                    bodyForward = { -bodyRight.y, bodyRight.x, 0.0f };
-                }
-            }
-
-            float standHeight = head.z - feet.z;
-            float pelvisHeight = pelvis.z - feet.z;
-            float heightRatio = std::clamp(standHeight / 1.52f, 0.45f, 1.15f);
-
-            Vec3 lSh = chest - bodyRight * 0.18f;
-            Vec3 rSh = chest + bodyRight * 0.18f;
-            Vec3 lEl{}, rEl{}, lHa{}, rHa{};
-
-            if (hasValidWeaponHold) {
-                lHa = weaponGrip + bodyForward * 0.09f;
-                rHa = weaponGrip - bodyForward * 0.06f;
-                lEl = Vec3::Lerp(lSh, lHa, 0.52f) - bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
-                rEl = Vec3::Lerp(rSh, rHa, 0.52f) + bodyRight * 0.07f - Vec3{ 0.0f, 0.0f, 0.12f * heightRatio };
-            }
-            else {
-                lEl = lSh - bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
-                rEl = rSh + bodyRight * 0.05f - Vec3{ 0.0f, 0.0f, 0.24f * heightRatio };
-                lHa = lEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
-                rHa = rEl + bodyForward * 0.16f - Vec3{ 0.0f, 0.0f, 0.10f * heightRatio };
-            }
-
-            Vec3 lHip{}, rHip{}, lKn{}, rKn{}, lFt{}, rFt{};
-            if (standHeight < 0.68f) {
-                // Prone (liggend)
-                lHip = pelvis - bodyRight * 0.12f;
-                rHip = pelvis + bodyRight * 0.12f;
-                lKn = lHip - bodyForward * 0.42f;
-                rKn = rHip - bodyForward * 0.42f;
-                lFt = lKn - bodyForward * 0.42f;
-                rFt = rKn - bodyForward * 0.42f;
-            }
-            else {
-                float headCrouch = std::clamp((1.38f - standHeight) / 0.42f, 0.0f, 1.0f);
-                float pelvisCrouch = std::clamp((0.82f - pelvisHeight) / 0.26f, 0.0f, 1.0f);
-                float crouchFactor = std::max(headCrouch, pelvisCrouch);
-
-                float hipHalfW = 0.11f + 0.04f * crouchFactor;
-                float kneeOutW = 0.11f + 0.13f * crouchFactor;
-                float kneeFwd = 0.03f + 0.34f * crouchFactor;
-                float footBack = 0.12f * crouchFactor;
-
-                lHip = pelvis - bodyRight * hipHalfW;
-                rHip = pelvis + bodyRight * hipHalfW;
-                lFt = feet - bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
-                rFt = feet + bodyRight * (hipHalfW + 0.02f) - bodyForward * footBack;
-                lKn = Vec3::Lerp(lHip, lFt, 0.50f) - bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
-                rKn = Vec3::Lerp(rHip, rFt, 0.50f) + bodyRight * (kneeOutW - hipHalfW) + bodyForward * kneeFwd;
-            }
-
-            outInfo.skeletonSegments = {
-                { head, neck }, { neck, chest }, { chest, spine }, { spine, pelvis },
-                { chest, lSh }, { lSh, lEl }, { lEl, lHa },
-                { chest, rSh }, { rSh, rEl }, { rEl, rHa },
-                { pelvis, lHip }, { lHip, lKn }, { lKn, lFt },
-                { pelvis, rHip }, { rHip, rKn }, { rKn, rFt }
-            };
-        }
 
 } // namespace InternalFeatures

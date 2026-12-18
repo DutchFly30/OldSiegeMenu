@@ -10,7 +10,6 @@
 namespace MenuUI {
 
     namespace {
-        // Dubbele 'Team Check' en 'Wall Check' tabs verwijderd (9 tabs over)
         const char* kTabNames[9] = {
             "Home",
             "Aimbot",
@@ -38,7 +37,6 @@ namespace MenuUI {
         void HandleMenuKeyNavigation(int tabCount) {
             if (!g_IsOpen || tabCount <= 0) return;
 
-            // Numpad 4 / Left Arrow -> vorige tab; Numpad 6 / Right Arrow -> volgende tab
             if (WasKeyPressedEdge(VK_LEFT) || WasKeyPressedEdge(VK_NUMPAD4)) {
                 g_ActiveTab = (g_ActiveTab - 1 + tabCount) % tabCount;
             }
@@ -46,7 +44,6 @@ namespace MenuUI {
                 g_ActiveTab = (g_ActiveTab + 1) % tabCount;
             }
 
-            // Numpad 8 / Up Arrow en Numpad 2 / Down Arrow scrollen soepel door het actieve paneel
             if ((GetAsyncKeyState(VK_UP) & 0x8000) || (GetAsyncKeyState(VK_NUMPAD8) & 0x8000)) {
                 float y = ImGui::GetScrollY();
                 ImGui::SetScrollY(y > 12.0f ? y - 12.0f : 0.0f);
@@ -57,7 +54,6 @@ namespace MenuUI {
                 ImGui::SetScrollY(y + 12.0f < maxY ? y + 12.0f : maxY);
             }
 
-            // Numpad 5 / Enter bevestigt actieve focus indien van toepassing
             if (WasKeyPressedEdge(VK_NUMPAD5)) {
                 ImGuiIO& io = ImGui::GetIO();
                 io.AddKeyEvent(ImGuiKey_Enter, true);
@@ -131,7 +127,6 @@ namespace MenuUI {
             ImGui::Combo("Target Priority", &s.targetPriority, priorities, IM_ARRAYSIZE(priorities));
             const char* teams[] = { "Enemies Only", "Friendlies Only", "All Players" };
             ImGui::Combo("Team Selection", &s.teamSelection, teams, IM_ARRAYSIZE(teams));
-            UITheme::ToggleSwitch("Ignore Teammates", &s.ignoreTeammates);
             UITheme::ToggleSwitch("Ignore Hostage", &s.ignoreHostage);
             UITheme::ToggleSwitch("Visibility Check", &s.visibilityCheck);
             ImGui::SliderFloat("Max Target Distance", &s.maxTargetDistance, 10.0f, 500.0f, "%.0f m");
@@ -159,7 +154,6 @@ namespace MenuUI {
             ImGui::Combo("Bone Selection", &s.boneSelection, bones, IM_ARRAYSIZE(bones));
             const char* teams[] = { "Enemies Only", "Friendlies Only", "All Players" };
             ImGui::Combo("Team Filter", &s.teamFilter, teams, IM_ARRAYSIZE(teams));
-            UITheme::ToggleSwitch("Ignore Teammates", &s.ignoreTeammates);
             UITheme::ToggleSwitch("Ignore Hostage", &s.ignoreHostage);
             UITheme::ToggleSwitch("Visibility Filter", &s.visibilityFilter);
             UITheme::ToggleSwitch("Auto-Fire on Silent Lock", &s.autoFire);
@@ -218,7 +212,6 @@ namespace MenuUI {
             ImGui::SliderFloat("Max Distance", &s.maxDistance, 10.0f, 300.0f, "%.0f m");
             const char* teams[] = { "Enemies Only", "Friendlies Only", "All Players" };
             ImGui::Combo("Team Filter", &s.teamFilter, teams, IM_ARRAYSIZE(teams));
-            UITheme::ToggleSwitch("Ignore Teammates", &s.ignoreTeammates);
             UITheme::ToggleSwitch("Ignore Hostage", &s.ignoreHostage);
             UITheme::ToggleSwitch("Visibility Filter", &s.visibilityFilter);
             UITheme::EndSectionCard();

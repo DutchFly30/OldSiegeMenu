@@ -30,6 +30,7 @@ struct HotkeyBind {
 
 struct AimbotSettings {
     bool enabled = false;
+    bool ignoreTeammates = true;
     HotkeyBind aimKey{ "Aimbot Activation", VK_RBUTTON, HotkeyMode::Hold };
     float fov = 45.0f;
     float smoothness = 6.5f;
@@ -50,6 +51,7 @@ struct AimbotSettings {
 
 struct SilentAimSettings {
     bool enabled = false;
+    bool ignoreTeammates = true;
     HotkeyBind activationKey{ "Silent Aim Activation", VK_XBUTTON1, HotkeyMode::Hold };
     float fov = 25.0f;
     float maxDistance = 120.0f;
@@ -111,6 +113,7 @@ struct WallCheckSettings {
 
 struct TriggerbotSettings {
     bool enabled = false;
+    bool ignoreTeammates = true;
     HotkeyBind activationKey{ "Triggerbot Activation", VK_LMENU, HotkeyMode::Hold };
     int reactionDelayMs = 45;
     float maxDistance = 100.0f;
